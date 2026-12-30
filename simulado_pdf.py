@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import datetime
 import hashlib
 import io
@@ -7,7 +8,6 @@ import logging
 import os
 import random
 import re
-import threading
 import time
 import unicodedata
 from typing import Any
@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+from reportlab.lib.enums import TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
@@ -145,29 +145,21 @@ def resolver_nivel_dificuldade(entrada: str | None) -> str:
 
 def validar_quantidade_simulado(entrada: str) -> int | None:
     texto = (entrada or "").strip()
-    # isdigit() aceita "²"/"٣", que quebram int() ou viram outro número.
-    if not re.fullmatch(r"[0-9]+", texto):
+    if not texto.isdigit():
         return None
     quantidade = int(texto)
     return quantidade if MIN_SIMULADO <= quantidade <= MAX_SIMULADO else None
 
 
-_CLIENTE_GENAI: genai.Client | None = None
-_LOCK_CLIENTE_GENAI = threading.Lock()
-
-
 def _obter_cliente_genai() -> genai.Client:
-    # Um cliente por lote vazava conexões; reutiliza o mesmo (thread-safe).
-    global _CLIENTE_GENAI
-    if _CLIENTE_GENAI is not None:
-        return _CLIENTE_GENAI
-    with _LOCK_CLIENTE_GENAI:
-        if _CLIENTE_GENAI is None:
-            api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-            if not api_key:
-                raise SimuladoError("GEMINI_API_KEY não encontrada no ambiente ou arquivo .env.")
-            _CLIENTE_GENAI = genai.Client(api_key=api_key)
-    return _CLIENTE_GENAI
+    # Cliente único do ai_service: um caminho só para a API, sem config
+    # divergente nem cliente novo a cada lote de questões.
+    from ai_service import _cliente
+
+    try:
+        return _cliente()
+    except Exception as exc:
+        raise SimuladoError(str(exc)) from exc
 
 
 def _extrair_json(texto: str) -> dict[str, Any]:
@@ -295,8 +287,8 @@ def _normalizar_questao(
         raise SimuladoError(f"A resolução comentada da questão {numero} está incompleta.")
     return {
         "numero": numero,
-        "disciplina": str(questao.get("disciplina") or "Geral").strip()[:120],
-        "assunto": str(questao.get("assunto") or "Conteúdo ENEM").strip()[:200],
+        "disciplina": str(questao.get("disciplina") or "Geral").strip(),
+        "assunto": str(questao.get("assunto") or "Conteúdo ENEM").strip(),
         "habilidade": habilidade,
         "raciocinio_central": raciocinio,
         "incidencia_pct": _normalizar_incidencia(questao.get("incidencia_pct")),
@@ -345,26 +337,18 @@ def _desenhar_marca_dagua_em_todos_pdfs(canvas, doc):
 def _normalizar_alternativas(raw_alts: Any) -> dict[str, str]:
     letras = ["A", "B", "C", "D", "E"]
     out: dict[str, str] = {}
-    def _limpar(letra: str, valor: Any) -> str:
-        # Só remove o prefixo se for a própria letra ("B) ..."). Com ponto,
-        # exige maiúscula/dígito depois: "E. coli" é conteúdo, não prefixo.
-        return re.sub(
-            rf"^{letra}(?:[\)\-:]\s*|\.\s+(?![a-zà-öø-ÿ]))",
-            "",
-            str("" if valor is None else valor).strip(),
-            flags=re.IGNORECASE,
-        )
-
     if isinstance(raw_alts, dict):
         for l in letras:
             v = raw_alts.get(l)
             if v is None:
                 v = raw_alts.get(l.lower())
-            out[l] = _limpar(l, v)
+            if v is None:
+                v = ""
+            out[l] = re.sub(r"^[A-Ea-e][\)\.\-:]\s*", "", str(v).strip())
         return out
     for i, l in enumerate(letras):
         v = raw_alts[i] if isinstance(raw_alts, list) and i < len(raw_alts) else ""
-        out[l] = _limpar(l, v)
+        out[l] = re.sub(r"^[A-Ea-e][\)\.\-:]\s*", "", str(v).strip())
     return out
 
 
@@ -427,7 +411,9 @@ assunto, habilidade, raciocinio_central, incidencia_pct, nivel, texto_apoio, com
     for indice_modelo, modelo in enumerate(modelos):
         prompt = prompt_base
         respostas_invalidas = 0
-        tentativas_modelo = 2 if indice_modelo == 0 else 1
+        # Retry quem faz é a fila (com teto/timeout); aqui 1 tentativa por
+        # modelo para não multiplicar chamadas dentro da mesma tarefa.
+        tentativas_modelo = 1
         for _ in range(tentativas_modelo):
             inicio = time.perf_counter()
             try:
@@ -502,7 +488,7 @@ assunto, habilidade, raciocinio_central, incidencia_pct, nivel, texto_apoio, com
                     type(exc).__name__,
                     str(exc)[:400],
                 )
-                if respostas_invalidas >= 2:
+                if respostas_invalidas >= 1:
                     break
                 if isinstance(exc, json.JSONDecodeError):
                     detalhe_validacao = (
@@ -539,13 +525,7 @@ def questoes_compartilhadas_disponiveis(
     nivel_dificuldade: str,
     quantidade: int,
 ) -> bool:
-    if (
-        not isinstance(user_id, int)
-        or isinstance(user_id, bool)
-        or user_id <= 0
-        or isinstance(quantidade, bool)
-        or quantidade <= 0
-    ):
+    if not isinstance(user_id, int) or user_id <= 0 or quantidade <= 0:
         return False
     import database
 
@@ -554,8 +534,7 @@ def questoes_compartilhadas_disponiveis(
         user_id=user_id,
         tema=area_ou_tema,
         nivel=nivel,
-        # Margem: linhas inválidas no pool não podem esconder as válidas seguintes.
-        limite=min(90, quantidade + 20),
+        limite=quantidade,
     )
     validas = 0
     for _, questao in disponiveis:
@@ -578,27 +557,14 @@ def _gerar_questoes_total(
     numero_inicial: int = 1,
     user_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    if (
-        not (area_ou_tema or "").strip()
-        or isinstance(total_qtd, bool)
-        or not isinstance(total_qtd, int)
-        or not (0 <= total_qtd <= MAX_SIMULADO)
-        or isinstance(numero_inicial, bool)
-        or not isinstance(numero_inicial, int)
-        or numero_inicial < 1
-    ):
+    if not area_ou_tema.strip() or not (0 <= total_qtd <= MAX_SIMULADO) or numero_inicial < 1:
         raise SimuladoError("Parâmetros inválidos para gerar questões.")
-    area_ou_tema = " ".join(area_ou_tema.split())[:300]
     if total_qtd == 0:
         return []
 
     import database
 
-    user_id = (
-        user_id
-        if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0
-        else None
-    )
+    user_id = user_id if isinstance(user_id, int) and user_id > 0 else None
     nivel = resolver_nivel_dificuldade(nivel_dificuldade)
     todas: list[dict[str, Any]] = []
     hashes_usados = (
@@ -627,7 +593,7 @@ def _gerar_questoes_total(
             user_id=user_id,
             tema=area_ou_tema,
             nivel=nivel,
-            limite=min(90, total_qtd + 20),
+            limite=total_qtd,
         ):
             try:
                 adicionar(questao, questao_hash)
@@ -681,7 +647,7 @@ def _gerar_questoes_total(
                     user_id=user_id,
                     tema=area_ou_tema,
                     nivel=nivel,
-                    limite=min(90, total_qtd - len(todas) + 20),
+                    limite=total_qtd - len(todas),
                     hashes_excluir=list(hashes_usados),
                     incluir_outras_areas=True,
                 )
@@ -705,15 +671,11 @@ def _gerar_questoes_total(
 
         hashes_lote = [_hash_questao(item) for item in itens_gerados]
         if user_id is not None and itens_gerados:
-            try:
-                database.salvar_questoes_compartilhadas(
-                    area_ou_tema,
-                    itens_gerados,
-                    hashes_lote,
-                )
-            except Exception:
-                # Pool é otimização; não pode derrubar questões já geradas.
-                logger.exception("Não foi possível salvar questões no pool compartilhado.")
+            database.salvar_questoes_compartilhadas(
+                area_ou_tema,
+                itens_gerados,
+                hashes_lote,
+            )
 
         adicionadas = 0
         for item, questao_hash in zip(itens_gerados, hashes_lote):
@@ -743,10 +705,7 @@ def _gerar_questoes_total(
 
     if user_id is not None:
         hashes_entregues = [_hash_questao(item) for item in todas]
-        try:
-            database.registrar_questoes_vistas(user_id, hashes_entregues)
-        except Exception:
-            logger.exception("Não foi possível registrar questões vistas: user_id=%s", user_id)
+        database.registrar_questoes_vistas(user_id, hashes_entregues)
     if len(todas) < total_qtd:
         logger.warning(
             "Simulado parcial entregue: user_id=%s solicitado=%s disponível=%s",
@@ -766,30 +725,22 @@ def _criar_estilos_pdf():
         "cor_primaria": cor_primaria,
         "cor_borda": cor_borda,
         "cor_fundo_box": cor_fundo_box,
-        "selo": ParagraphStyle("Selo", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, leading=13, textColor=cor_primaria, spaceAfter=3),
-        "titulo": ParagraphStyle("Titulo", parent=styles["Heading1"], fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=colors.HexColor("#0F172A"), spaceAfter=5),
-        "meta": ParagraphStyle("Meta", parent=styles["Normal"], fontName="Helvetica", fontSize=10.5, leading=15, textColor=colors.HexColor("#374151"), spaceAfter=11),
-        "secao": ParagraphStyle("Secao", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=13, leading=17, textColor=cor_primaria, spaceBefore=11, spaceAfter=5),
-        "questao_cab": ParagraphStyle("QCab", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=12.5, leading=16, textColor=cor_primaria, spaceBefore=11, spaceAfter=5),
-        "corpo": ParagraphStyle("Corpo", parent=styles["Normal"], fontName="Helvetica", fontSize=11.5, leading=17, textColor=colors.HexColor("#111827"), alignment=TA_JUSTIFY, spaceAfter=7),
-        "resposta_direta": ParagraphStyle("RespostaDireta", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=12, leading=17, textColor=colors.HexColor("#0F172A"), alignment=TA_LEFT, spaceAfter=4),
-        "grade_cab": ParagraphStyle("GradeCab", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, leading=13, textColor=colors.white, alignment=TA_CENTER),
-        "grade_rotulo": ParagraphStyle("GradeRotulo", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10.5, leading=14, textColor=colors.HexColor("#0B1B37"), alignment=TA_CENTER),
-        "grade_marca": ParagraphStyle("GradeMarca", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10.5, leading=14, textColor=colors.white, alignment=TA_CENTER),
-        "grade_nota": ParagraphStyle("GradeNota", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10.5, leading=14, textColor=colors.HexColor("#0B1B37"), alignment=TA_CENTER),
-        "comando": ParagraphStyle("Comando", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=12, leading=16, textColor=colors.HexColor("#0F172A"), spaceAfter=7),
-        "alt": ParagraphStyle("Alt", parent=styles["Normal"], fontName="Helvetica", fontSize=11, leading=15.5, textColor=colors.HexColor("#1F2937"), leftIndent=10, spaceAfter=4),
-        "gabarito": ParagraphStyle("Gab", parent=styles["Normal"], fontName="Helvetica", fontSize=11.5, leading=17, textColor=colors.HexColor("#111827"), alignment=TA_JUSTIFY, spaceAfter=10),
-        "celula_esq": ParagraphStyle("CEsq", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, leading=13, textColor=colors.HexColor("#0F172A"), alignment=TA_LEFT),
-        "celula_dir": ParagraphStyle("CDir", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, leading=13, textColor=colors.HexColor("#111827"), alignment=TA_LEFT),
+        "selo": ParagraphStyle("Selo", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9, textColor=cor_primaria, spaceAfter=2),
+        "titulo": ParagraphStyle("Titulo", parent=styles["Heading1"], fontName="Helvetica-Bold", fontSize=15, leading=19, textColor=colors.HexColor("#0F172A"), spaceAfter=4),
+        "meta": ParagraphStyle("Meta", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=12, textColor=colors.HexColor("#374151"), spaceAfter=10),
+        "secao": ParagraphStyle("Secao", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=11.5, leading=15, textColor=cor_primaria, spaceBefore=10, spaceAfter=4),
+        "questao_cab": ParagraphStyle("QCab", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=10.2, leading=14, textColor=cor_primaria, spaceBefore=10, spaceAfter=4),
+        "corpo": ParagraphStyle("Corpo", parent=styles["Normal"], fontName="Helvetica", fontSize=10, leading=14.8, textColor=colors.HexColor("#111827"), alignment=TA_JUSTIFY, spaceAfter=6),
+        "comando": ParagraphStyle("Comando", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, leading=14, textColor=colors.HexColor("#0F172A"), spaceAfter=6),
+        "alt": ParagraphStyle("Alt", parent=styles["Normal"], fontName="Helvetica", fontSize=9.8, leading=13.5, textColor=colors.HexColor("#1F2937"), leftIndent=10, spaceAfter=3.5),
+        "gabarito": ParagraphStyle("Gab", parent=styles["Normal"], fontName="Helvetica", fontSize=9.7, leading=14.8, textColor=colors.HexColor("#111827"), alignment=TA_JUSTIFY, spaceAfter=9),
+        "celula_esq": ParagraphStyle("CEsq", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.3, leading=11.5, textColor=colors.HexColor("#0F172A"), alignment=TA_LEFT),
+        "celula_dir": ParagraphStyle("CDir", parent=styles["Normal"], fontName="Helvetica", fontSize=8.2, leading=11.6, textColor=colors.HexColor("#111827"), alignment=TA_LEFT),
     }
 
 
 def _escapar_html(txt: str) -> str:
-    # _limpar_texto_resumo troca símbolos que a Helvetica não tem (emoji, setas,
-    # gregas) por texto; sem isso o PDF mostrava glifos errados.
-    limpo = _limpar_texto_resumo(txt)
-    return limpo.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br/>")
+    return str(txt or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br/>")
 
 
 _SUBSTITUICOES_SIMBOLOS_RESUMO = str.maketrans(
@@ -915,10 +866,10 @@ def _desenhar_capa_pdf(
 
     margem = 1.6 * cm
     canvas.setFillColor(colors.white)
-    canvas.setFont("Helvetica-Bold", 10)
+    canvas.setFont("Helvetica-Bold", 9)
     canvas.drawString(margem, altura - 1.7 * cm, "EXAME NACIONAL DA SUA VIRADA")
     canvas.setFillColor(colors.HexColor("#D8E1F1"))
-    canvas.setFont("Helvetica", 10.5)
+    canvas.setFont("Helvetica", 9)
     canvas.drawString(margem, altura - 2.25 * cm, "Material de estudos • preparação para o ENEM")
 
     canvas.setFillColor(colors.white)
@@ -945,16 +896,16 @@ def _desenhar_capa_pdf(
     estilo_titulo = ParagraphStyle(
         "CapaAprovaTitulo",
         fontName="Helvetica-Bold",
-        fontSize=22,
-        leading=27,
+        fontSize=19,
+        leading=23,
         textColor=colors.white,
         spaceAfter=0,
     )
     estilo_subtitulo = ParagraphStyle(
         "CapaAprovaSubtitulo",
         fontName="Helvetica",
-        fontSize=12,
-        leading=16,
+        fontSize=10,
+        leading=14,
         textColor=colors.HexColor("#DCE5F2"),
         spaceAfter=0,
     )
@@ -970,28 +921,28 @@ def _desenhar_capa_pdf(
         canvas,
         subtitulo,
         margem,
-        altura - 16.2 * cm,
+        altura - 15.45 * cm,
         8.0 * cm,
         estilo_subtitulo,
     )
 
-    etiqueta_exibida = " ".join(_limpar_texto_resumo(etiqueta).split())[:38] or "MATERIAL ENEM"
+    etiqueta_exibida = (etiqueta or "MATERIAL ENEM").strip()[:38]
     caixa_x = largura - 7.3 * cm
     caixa_y = altura - 14.0 * cm
     canvas.setFillColor(COR_CAPA_AMARELA)
-    canvas.roundRect(caixa_x, caixa_y, 6.1 * cm, 0.92 * cm, 0.28 * cm, fill=1, stroke=0)
+    canvas.roundRect(caixa_x, caixa_y, 6.1 * cm, 0.82 * cm, 0.28 * cm, fill=1, stroke=0)
     canvas.setFillColor(COR_CAPA_FUNDO)
-    tamanho_fonte = 10.5
+    tamanho_fonte = 8.5
     while (
         canvas.stringWidth(etiqueta_exibida.upper(), "Helvetica-Bold", tamanho_fonte)
         > 5.7 * cm
-        and tamanho_fonte > 7
+        and tamanho_fonte > 6
     ):
         tamanho_fonte -= 0.5
     canvas.setFont("Helvetica-Bold", tamanho_fonte)
     canvas.drawCentredString(
         caixa_x + 3.05 * cm,
-        caixa_y + 0.33 * cm,
+        caixa_y + 0.29 * cm,
         etiqueta_exibida.upper(),
     )
 
@@ -1010,7 +961,7 @@ def _desenhar_capa_pdf(
         stroke=0,
     )
     canvas.setFillColor(COR_CAPA_FUNDO)
-    canvas.setFont("Helvetica-Bold", 10)
+    canvas.setFont("Helvetica-Bold", 8)
     canvas.drawCentredString(
         cartao_x + cartao_largura / 2,
         cartao_y + cartao_altura - 0.52 * cm,
@@ -1019,8 +970,8 @@ def _desenhar_capa_pdf(
     letras = ("A", "B", "C", "D", "E")
     for indice in range(6):
         y = cartao_y + cartao_altura - (1.2 + indice * 0.75) * cm
-        canvas.setFont("Helvetica-Bold", 8.5)
-        canvas.drawString(cartao_x + 0.32 * cm, y - 0.07 * cm, f"{indice + 1:02d}")
+        canvas.setFont("Helvetica-Bold", 7)
+        canvas.drawString(cartao_x + 0.32 * cm, y - 0.06 * cm, f"{indice + 1:02d}")
         resposta = (indice * 3 + 2) % len(letras)
         for coluna, letra in enumerate(letras):
             centro_x = cartao_x + (1.55 + coluna * 0.94) * cm
@@ -1034,13 +985,13 @@ def _desenhar_capa_pdf(
                 canvas.setFillColor(colors.white)
                 canvas.circle(centro_x, y, 0.23 * cm, fill=1, stroke=1)
                 canvas.setFillColor(COR_CAPA_FUNDO)
-            canvas.setFont("Helvetica-Bold", 8)
-            canvas.drawCentredString(centro_x, y - 0.07 * cm, letra)
+            canvas.setFont("Helvetica-Bold", 6.5)
+            canvas.drawCentredString(centro_x, y - 0.05 * cm, letra)
 
     canvas.setFillColor(colors.HexColor("#59BCE8"))
-    canvas.setFont("Helvetica-Bold", 9)
-    nome = " ".join(_limpar_texto_resumo(nome_aluno).split())[:48]
-    if nome:
+    canvas.setFont("Helvetica-Bold", 7)
+    if nome_aluno:
+        nome = " ".join(str(nome_aluno).split())[:48]
         canvas.drawString(margem, 6.1 * cm, f"PREPARADO PARA: {nome}")
     else:
         canvas.drawString(margem, 6.1 * cm, "NOME DO(A) PARTICIPANTE")
@@ -1048,7 +999,7 @@ def _desenhar_capa_pdf(
     canvas.setLineWidth(0.7)
     canvas.line(margem, 5.7 * cm, largura - margem, 5.7 * cm)
     canvas.setFillColor(colors.HexColor("#59BCE8"))
-    canvas.setFont("Helvetica-Bold", 8.5)
+    canvas.setFont("Helvetica-Bold", 7)
     canvas.drawString(margem, 5.05 * cm, "CURSO E UNIVERSIDADE DOS SONHOS")
     canvas.line(margem, 4.68 * cm, largura - margem, 4.68 * cm)
     canvas.drawString(margem, 4.05 * cm, "DATA DE INÍCIO")
@@ -1057,21 +1008,21 @@ def _desenhar_capa_pdf(
     canvas.setFillColor(COR_CAPA_AMARELA)
     canvas.roundRect(margem - 0.35 * cm, 1.75 * cm, largura - 2 * margem + 0.7 * cm, 0.62 * cm, 0.18 * cm, fill=1, stroke=0)
     canvas.setFillColor(COR_CAPA_FUNDO)
-    canvas.setFont("Helvetica-Bold", 9)
+    canvas.setFont("Helvetica-Bold", 7.5)
     canvas.drawCentredString(
         largura / 2,
         1.97 * cm,
         "Feito para estudar com foco, constância e estratégia.",
     )
     canvas.setFillColor(COR_CAPA_AMARELA)
-    canvas.setFont("Helvetica-Oblique", 9.5)
+    canvas.setFont("Helvetica-Oblique", 8.5)
     canvas.drawCentredString(
         largura / 2,
         1.12 * cm,
         "Avance no seu ritmo: constância vale mais que pressa.",
     )
     canvas.setFillColor(colors.HexColor("#DCE5F2"))
-    canvas.setFont("Helvetica", 8)
+    canvas.setFont("Helvetica", 7)
     canvas.drawCentredString(
         largura / 2,
         0.55 * cm,
@@ -1246,13 +1197,8 @@ def gerar_simulado_pdf(
     numero_inicial: int = 1,
     user_id: int | None = None,
 ) -> tuple[io.BytesIO, io.BytesIO, str]:
-    tema_limpo = " ".join((tema_ou_area or "").split())[:300]
-    if (
-        not tema_limpo
-        or isinstance(qtd, bool)
-        or not isinstance(qtd, int)
-        or not (0 <= qtd <= MAX_SIMULADO)
-    ):
+    tema_limpo = (tema_ou_area or "").strip()
+    if not tema_limpo or not (0 <= qtd <= MAX_SIMULADO):
         raise SimuladoError("Parâmetros inválidos para simulado.")
     nivel = resolver_nivel_dificuldade(nivel_dificuldade)
     questoes = _gerar_questoes_total(
@@ -1288,13 +1234,8 @@ def gerar_questoes_pdf(
     nivel_dificuldade: str = "Misto (Fácil, Médio e Difícil)",
     user_id: int | None = None,
 ) -> tuple[io.BytesIO, str]:
-    tema_limpo = " ".join((tema_ou_area or "").split())[:300]
-    if (
-        not tema_limpo
-        or isinstance(qtd, bool)
-        or not isinstance(qtd, int)
-        or not (MIN_QUESTOES <= qtd <= MAX_QUESTOES)
-    ):
+    tema_limpo = (tema_ou_area or "").strip()
+    if not tema_limpo or not (MIN_QUESTOES <= qtd <= MAX_QUESTOES):
         raise SimuladoError("Parâmetros inválidos para questões.")
     nivel = resolver_nivel_dificuldade(nivel_dificuldade)
     questoes = _gerar_questoes_total(
@@ -1353,18 +1294,9 @@ def gerar_questoes_pdf(
 
 
 def montar_pdf_resumo_de_dados(dados: dict[str, Any], assunto_fallback: str) -> tuple[io.BytesIO, str]:
-    if not isinstance(dados, dict):
-        dados = {}
-    subtopicos = dados.get("subtopicos")
-    if not isinstance(subtopicos, list):
-        subtopicos = []
+    subtopicos = dados.get("subtopicos") or []
     exemplos: list[str] = []
-    perguntas_raw = dados.get("exemplos_perguntas")
-    if isinstance(perguntas_raw, str):
-        perguntas_raw = [perguntas_raw]
-    elif not isinstance(perguntas_raw, list):
-        perguntas_raw = []
-    for pergunta in perguntas_raw:
+    for pergunta in dados.get("exemplos_perguntas") or []:
         pergunta_limpa = _limpar_texto_resumo(pergunta)
         if pergunta_limpa:
             exemplos.append(pergunta_limpa)
@@ -1372,40 +1304,12 @@ def montar_pdf_resumo_de_dados(dados: dict[str, Any], assunto_fallback: str) -> 
             break
     if len(exemplos) < 3:
         exemplos = list(EXEMPLOS_PERGUNTAS_RESUMO_PADRAO[:4])
-    checklist = dados.get("checklist_revisao")
-    if isinstance(checklist, str):
-        checklist = [checklist]
-    elif not isinstance(checklist, list):
-        checklist = []
+    checklist = dados.get("checklist_revisao") or []
     titulo_doc = _limpar_texto_resumo(dados.get("titulo") or assunto_fallback)
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=1.8 * cm, rightMargin=1.8 * cm, topMargin=1.9 * cm, bottomMargin=1.9 * cm)
     est = _criar_estilos_pdf()
     story: list[Any] = [Paragraph(f"{NOME_BOT.upper()} - RESUMO APROFUNDADO", est["selo"]), Paragraph(_escapar_html(titulo_doc), est["titulo"]), HRFlowable(width="100%", thickness=1.2, color=est["cor_primaria"], spaceAfter=10)]
-    resposta_direta = _limpar_texto_resumo(dados.get("resposta_direta") or "")
-    if resposta_direta:
-        quadro_resposta = Table(
-            [[Paragraph(_escapar_html(resposta_direta), est["resposta_direta"])]],
-            colWidths=[A4[0] - (3.6 * cm)],
-        )
-        quadro_resposta.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, -1), est["cor_fundo_box"]),
-                    ("BOX", (0, 0), (-1, -1), 0.8, est["cor_borda"]),
-                    ("LINEBEFORE", (0, 0), (0, -1), 3, est["cor_primaria"]),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 10),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-                    ("TOPPADDING", (0, 0), (-1, -1), 9),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
-                ]
-            )
-        )
-        story.extend([
-            Paragraph("Resposta direta ao pedido", est["secao"]),
-            quadro_resposta,
-            Spacer(1, 9),
-        ])
     for sub in subtopicos:
         if isinstance(sub, dict):
             subtitulo = _limpar_texto_resumo(sub.get("subtitulo") or "Tópico")
@@ -1476,27 +1380,14 @@ def gerar_proposta_redacao_pdf(tema_pedido: str | None = None, eixo_escolhido: s
 
 
 def montar_pdf_correcao_redacao(dados_corr: dict[str, Any], titulo_fallback: str = "Redação ENEM") -> tuple[io.BytesIO, str]:
-    if not isinstance(dados_corr, dict):
-        dados_corr = {}
     titulo = str(dados_corr.get("titulo_avaliacao") or f"{NOME_BOT} • Correção de Redação").strip()
     tema_inf = str(dados_corr.get("tema_informado") or "Não informado").strip()
-    tabela_diag = dados_corr.get("tabela_diagnostico")
-    if not isinstance(tabela_diag, list):
-        tabela_diag = []
-    repertorios = dados_corr.get("repertorios_recomendados")
-    if not isinstance(repertorios, list):
-        repertorios = []
+    competencias = dados_corr.get("competencias") or []
+    tabela_diag = dados_corr.get("tabela_diagnostico") or []
+    repertorios = dados_corr.get("repertorios_recomendados") or []
     diag_geral = str(dados_corr.get("diagnostico_geral") or "").strip()
-    competencias_raw = dados_corr.get("competencias")
-    competencias = competencias_raw if isinstance(competencias_raw, list) else []
     soma = sum(_nota_para_faixa_redacao(c.get("nota")) for c in competencias if isinstance(c, dict))
-    if any(isinstance(c, dict) for c in competencias):
-        nota_total = soma
-    else:
-        # _nota_para_faixa_redacao é por competência (teto 200): usá-la no total
-        # transformava 840 em 200.
-        encontrado = re.search(r"-?\d+", str(dados_corr.get("nota_total") or ""))
-        nota_total = max(0, min(1000, int(encontrado.group(0)))) if encontrado else 0
+    nota_total = soma if competencias else _nota_para_faixa_redacao(dados_corr.get("nota_total"))
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=1.5 * cm, rightMargin=1.5 * cm, topMargin=1.8 * cm, bottomMargin=1.8 * cm)
@@ -1505,60 +1396,18 @@ def montar_pdf_correcao_redacao(dados_corr: dict[str, Any], titulo_fallback: str
     story: list[Any] = [Paragraph(f"{NOME_BOT.upper()} • RELATÓRIO C1–C5", est["selo"]), Paragraph(_escapar_html(titulo), est["titulo"]), Paragraph(f"<b>Tema:</b> {_escapar_html(tema_inf)} &nbsp;|&nbsp; <b>Nota:</b> <b>{nota_total}/1000</b>", est["meta"]), HRFlowable(width="100%", thickness=1.2, color=est["cor_primaria"], spaceAfter=10)]
 
     faixas = [0, 40, 80, 120, 160, 200]
-    azul_escuro = colors.HexColor("#0B1B37")
-    grade = [[
-        Paragraph("<b>COMP.</b>", est["grade_cab"]),
-        *[
-            Paragraph(f"<b>{faixa}</b>", est["grade_cab"])
-            for faixa in faixas
-        ],
-        Paragraph("<b>NOTA</b>", est["grade_cab"]),
-    ]]
-    estilos_grade = [
-        ("BACKGROUND", (0, 0), (-1, 0), azul_escuro),
-        ("BACKGROUND", (0, 1), (-1, -1), colors.white),
-        ("TEXTCOLOR", (0, 0), (-1, -1), azul_escuro),
-        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("GRID", (0, 0), (-1, -1), 0.7, est["cor_borda"]),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-    ]
+    grade = [[Paragraph("<b>COMP.</b>", est["celula_esq"])] + [Paragraph(f"<b>{f}</b>", est["celula_esq"]) for f in faixas] + [Paragraph("<b>NOTA</b>", est["celula_esq"])]]
     for c in competencias:
         if isinstance(c, dict):
             nc = _nota_para_faixa_redacao(c.get("nota"))
-            indice_faixa = min(
-                range(len(faixas)),
-                key=lambda indice: abs(faixas[indice] - nc),
-            )
-            indice_linha = len(grade)
-            grade.append([
-                Paragraph(
-                    f"<b>{_escapar_html(c.get('codigo', ''))}</b>",
-                    est["grade_rotulo"],
-                ),
-                *[
-                    Paragraph(
-                        "<b>X</b>" if indice == indice_faixa else "",
-                        est["grade_marca"],
-                    )
-                    for indice in range(len(faixas))
-                ],
-                Paragraph(f"<b>{nc}</b>", est["grade_nota"]),
-            ])
-            indice_coluna_faixa = indice_faixa + 1
-            estilos_grade.append((
-                "BACKGROUND",
-                (indice_coluna_faixa, indice_linha),
-                (indice_coluna_faixa, indice_linha),
-                azul_escuro,
-            ))
+            faixa_marcada = min(faixas, key=lambda faixa: abs(faixa - nc))
+            grade.append([Paragraph(f"<b>{_escapar_html(c.get('codigo', ''))}</b>", est["celula_esq"])] + [Paragraph(f"<b>{'■' if faixa_marcada == f else '□'}</b>", est["celula_dir"]) for f in faixas] + [Paragraph(f"<b>{nc}</b>", est["celula_esq"])])
     tab_g = Table(
         grade,
         colWidths=[largura_util * 0.14] + [largura_util * 0.12] * 6 + [largura_util * 0.14],
         repeatRows=1,
     )
-    tab_g.setStyle(TableStyle(estilos_grade))
+    tab_g.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), est["cor_primaria"]), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("ALIGN", (1, 0), (-1, -1), "CENTER"), ("GRID", (0, 0), (-1, -1), 0.7, est["cor_borda"])]))
     story.extend([tab_g, Spacer(1, 10)])
     if diag_geral:
         story.extend([
@@ -1686,12 +1535,9 @@ def montar_pdf_correcao_questoes(
     dados_corr: dict[str, Any],
     titulo_fallback: str = "Correção de questões",
 ) -> tuple[io.BytesIO, str]:
-    if not isinstance(dados_corr, dict):
-        dados_corr = {}
-    questoes_raw = dados_corr.get("questoes")
     questoes = [
         item
-        for item in (questoes_raw if isinstance(questoes_raw, list) else [])
+        for item in (dados_corr.get("questoes") or [])
         if isinstance(item, dict)
     ]
     if not questoes:

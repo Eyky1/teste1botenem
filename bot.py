@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import asyncio
 import io
 import logging
@@ -6,14 +7,12 @@ import os
 import re
 import sys
 import time
-import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
 from dotenv import load_dotenv
 from telegram import InputFile, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatAction
-from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
@@ -22,7 +21,8 @@ from ai_service import (
     EIXOS_REDACAO_OPCOES,
     EXEMPLOS_PERGUNTAS_RESUMO_PADRAO,
     FILA_GEMINI,
-    MAX_BYTES_MIDIA_GEMINI,
+    categoria_gemini,
+    
     MENSAGEM_SERVIDOR_OCUPADO,
     MENSAGEM_VIP_APROVA800,
     NOME_BOT,
@@ -33,21 +33,18 @@ from ai_service import (
     corrigir_questoes_estruturadas_texto,
     corrigir_redacao_estruturada_midia,
     corrigir_redacao_estruturada_texto,
-    _nota_para_faixa_redacao,
     gerar_resumo_aprofundado_subtopicos,
     montar_mensagem_menu_rapido,
 )
 from database import (
     buscar_resumo_cache,
-    estornar_uso_pesado,
     garantir_usuario,
     init_db,
     limpar_estado_simulado_lote,
-    obter_id_documento_telegram,
-    remover_id_documento_telegram,
     registrar_correcao_redacao,
+    obter_nome_cadastro,
     registrar_uso_pesado,
-    salvar_id_documento_telegram,
+    salvar_nome_cadastro,
     salvar_estado_simulado_lote,
 )
 from simulado_pdf import (
@@ -83,11 +80,8 @@ logging.basicConfig(
 logger = logging.getLogger("Aprova800Bot")
 
 USUARIOS_EM_PROCESSO: set[int] = set()
+LOCK_USUARIOS = asyncio.Lock()
 INTERVALO_STATUS_SEGUNDOS = 10
-MAX_TEXTO_TELEGRAM = 4096
-MAX_LEGENDA_TELEGRAM = 1024
-MAX_DOCUMENTO_TELEGRAM = 50 * 1024 * 1024
-RODAPE_MENU = "\n\nUse /menu para voltar ao menu."
 
 
 def _config_inteiro_ambiente(nome: str, padrao: int, minimo: int) -> int:
@@ -108,19 +102,15 @@ LIMITE_SIMULADOS_DIARIO = _config_inteiro_ambiente(
 )
 COOLDOWN_SIMULADO_SEGUNDOS = _config_inteiro_ambiente(
     "COOLDOWN_SIMULADO_SEGUNDOS",
-    60,
+    0,
     0,
 )
-LIMITE_CORRECOES_REDACAO_DIARIO = _config_inteiro_ambiente(
-    "LIMITE_CORRECOES_REDACAO_DIARIO",
-    5,
-    1,
-)
-COOLDOWN_CORRECAO_REDACAO_SEGUNDOS = _config_inteiro_ambiente(
-    "COOLDOWN_CORRECAO_REDACAO_SEGUNDOS",
-    60,
-    0,
-)
+# IDs do Telegram sem limite (dono/testes), separados por vírgula no .env:
+# ADMIN_USER_IDS=123456789
+ADMIN_USER_IDS = {
+    int(parte) for parte in os.environ.get("ADMIN_USER_IDS", "").split(",")
+    if parte.strip().isdigit()
+}
 
 (
     AGUARDANDO_OPCAO_MENU,
@@ -137,7 +127,8 @@ COOLDOWN_CORRECAO_REDACAO_SEGUNDOS = _config_inteiro_ambiente(
     REDACAO_TEMA,
     REDACAO_ENVIO,
     CORRECAO_QUESTOES_ENVIO,
-) = range(14)
+    CADASTRO_NOME,
+) = range(15)
 
 TECLADO_MENU = ReplyKeyboardMarkup(
     [
@@ -188,102 +179,37 @@ TECLADO_CRONOGRAMAS_PRONTOS = ReplyKeyboardMarkup(
 
 
 def _limpar_nome_arquivo(texto: str) -> str:
-    # Sem normalizar, "Função quadrática 🔥" virava "Fun_o_quadr_tica" e um tema
-    # só de emoji gerava nome vazio (arquivo "simulado__10q.pdf").
-    sem_acento = unicodedata.normalize("NFKD", str(texto or ""))
-    ascii_texto = sem_acento.encode("ascii", "ignore").decode("ascii")
-    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", ascii_texto.strip().lower())
-    return slug[:45].strip("_-") or "aprova800"
-
-
-def _sem_acento(texto: str) -> str:
-    normalizado = unicodedata.normalize("NFKD", str(texto or ""))
-    return normalizado.encode("ascii", "ignore").decode("ascii").lower()
-
-
-def _texto_entrada(update: Update, limite: int = 300) -> str:
-    mensagem = getattr(update, "message", None)
-    texto = getattr(mensagem, "text", None) or ""
-    return " ".join(str(texto).split())[:limite]
-
-
-def _truncar_com_rodape(texto: str, limite: int) -> str:
-    completo = anexar_menu_rodape(str(texto or ""))
-    if len(completo) <= limite:
-        return completo
-    base = str(texto or "").rstrip()
-    if base.endswith(RODAPE_MENU.strip()):
-        base = base[: -len(RODAPE_MENU.strip())].rstrip()
-    espaco = max(0, limite - len(RODAPE_MENU) - 1)
-    return base[:espaco].rstrip() + "…" + RODAPE_MENU
-
-
-def _legenda(texto: str) -> str:
-    return _truncar_com_rodape(texto, MAX_LEGENDA_TELEGRAM)
+    return (re.sub(r"[^a-zA-Z0-9_-]+", "_", (texto or "aprova800").strip())[:45] or "aprova800").strip("_")
 
 
 async def _adquirir_usuario(user_id: int) -> bool:
-    # Sem await entre checar e adicionar, isto já é atômico no event loop.
-    # Um asyncio.Lock global criado no import quebra fora do loop (Python 3.9)
-    # e, se o handler fosse cancelado esperando a trava, o usuário ficava preso.
-    if user_id in USUARIOS_EM_PROCESSO:
-        return False
-    USUARIOS_EM_PROCESSO.add(user_id)
-    return True
+    async with LOCK_USUARIOS:
+        if user_id in USUARIOS_EM_PROCESSO:
+            return False
+        USUARIOS_EM_PROCESSO.add(user_id)
+        return True
 
 
 async def _liberar_usuario(user_id: int) -> None:
-    USUARIOS_EM_PROCESSO.discard(user_id)
+    async with LOCK_USUARIOS:
+        USUARIOS_EM_PROCESSO.discard(user_id)
 
 
 async def _enviar_texto(update: Update, texto: str, teclado: ReplyKeyboardMarkup | None = None) -> None:
-    mensagem = getattr(update, "message", None)
-    texto_final = _truncar_com_rodape(texto, MAX_TEXTO_TELEGRAM)
-    markup = teclado if teclado is not None else TECLADO_MENU
-    if mensagem:
-        await mensagem.reply_text(texto_final, reply_markup=markup)
-        return
-    chat = getattr(update, "effective_chat", None)
-    if chat is not None:
-        await chat.send_message(texto_final, reply_markup=markup)
-
-
-async def _enviar_acao(update: Update) -> None:
-    """send_action é cosmético: se falhar, não pode impedir a entrega."""
-    try:
-        mensagem = getattr(update, "message", None)
-        chat = getattr(mensagem, "chat", None)
-        if chat is not None:
-            await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
-    except Exception:
-        logger.debug("Falha ao enviar ação de upload.", exc_info=True)
-
-
-async def _estornar_limite(user_id: int | None, comando: str | None) -> None:
-    if user_id is None or not comando:
-        return
-    try:
-        await asyncio.to_thread(estornar_uso_pesado, user_id, comando)
-    except Exception:
-        logger.exception(
-            "Falha ao estornar limite | user_id=%s comando=%s", user_id, comando
-        )
-
-
-async def _executar_db_seguro(func: Callable[..., Any], *args: Any) -> bool:
-    """Escrita auxiliar no banco não pode derrubar um fluxo já concluído."""
-    try:
-        await asyncio.to_thread(func, *args)
-        return True
-    except Exception:
-        logger.exception("Falha em escrita auxiliar no banco: %s", getattr(func, "__name__", func))
-        return False
+    if update.message:
+        await update.message.reply_text(anexar_menu_rodape(texto), reply_markup=teclado if teclado is not None else TECLADO_MENU)
 
 
 def _mensagem_erro_operacao(erro: Exception) -> str:
     if isinstance(erro, (AIServiceError, SimuladoError)):
-        return str(erro)
-    return mensagem_erro_provedor(erro)
+        detalhe = str(erro)
+    else:
+        detalhe = mensagem_erro_provedor(erro)
+    return (
+        f"{detalhe}\n\n"
+        "🤖 Isso provavelmente foi um erro temporário da API de IA que gera "
+        "o material. Já vai ser resolvido: espera um pouquinho e tenta de novo."
+    )
 
 
 def _formatar_tempo_espera(segundos: int) -> str:
@@ -305,6 +231,8 @@ async def _validar_limite_pedido(
     if user is None:
         await _enviar_texto(update, "Não consegui identificar sua conta. Tente novamente.")
         return False
+    if user.id in ADMIN_USER_IDS:
+        return True
     try:
         permitido, motivo, espera, restante = await asyncio.to_thread(
             registrar_uso_pesado,
@@ -330,9 +258,11 @@ async def _validar_limite_pedido(
         )
     elif motivo == "limite_diario":
         mensagem = (
-            f"Você atingiu o limite de {limite_diario} "
-            f"{'simulados' if comando == 'simulado' else 'correções de redação'} hoje. "
-            f"Tente novamente em {_formatar_tempo_espera(espera)}."
+            f"Você atingiu o limite de {limite_diario} simulados hoje. "
+            "Esse limite existe para não sobrecarregar o servidor e não "
+            "prejudicar os outros alunos que estão usando ao mesmo tempo. "
+            f"Volta em {_formatar_tempo_espera(espera)} que libera de novo. "
+            "As outras funções continuam liberadas."
         )
     else:
         logger.error("Motivo desconhecido ao aplicar limite IA: comando=%s motivo=%s", comando, motivo)
@@ -385,38 +315,38 @@ async def _executar_com_fila_sob_demanda(
     tipo: str = "geração IA",
     payload: dict[str, Any] | None = None,
     cache_hit: bool = False,
-    comando_limite: str | None = None,
 ):
-    msg = getattr(update, "message", None)
-    user = getattr(update, "effective_user", None)
+    msg = update.message
+    user = update.effective_user
     if not msg or not user:
-        # O limite já pode ter sido registrado antes desta chamada.
-        await _estornar_limite(getattr(user, "id", None), comando_limite)
         return None, False
 
     if not await _adquirir_usuario(user.id):
-        await _estornar_limite(user.id, comando_limite)
         await _enviar_texto(update, "⏳ Já estou finalizando seu pedido anterior. Não requisite nada nem envie novas mensagens enquanto isso.")
         return None, False
 
     async def _notificar_sobrecarga(posicao: int, eta_s: int) -> None:
-        try:
-            await msg.reply_text(
-                _truncar_com_rodape(
-                    f"⏳ Seu pedido foi recebido e entrou na fila "
-                    f"(posição {posicao} • tempo estimado: ~{eta_s}s).\n"
-                    "Não envie outro pedido enquanto este estiver sendo processado.",
-                    MAX_TEXTO_TELEGRAM,
+        await msg.reply_text(
+            anexar_menu_rodape(
+                f"⏳ Pedido recebido! Posição na fila: {posicao}.\n"
+                f"Tempo estimado: ~{_formatar_tempo_espera(eta_s)}.\n"
+                + (
+                    "Simulados e questões demoram mais porque a IA gera e "
+                    "confere cada questão uma por uma, com alternativas e "
+                    "gabarito. É esse processamento que causa a demora.\n"
+                    if categoria_gemini(tipo) in {"simulado", "questoes"}
+                    else "Esse tipo de pedido é mais leve e costuma voltar rápido.\n"
                 )
+                + "Não envie outro pedido enquanto este estiver sendo processado."
             )
-        except Exception:
-            logger.debug("Falha ao avisar posição na fila.", exc_info=True)
+        )
 
     inicio = time.perf_counter()
     logger.info(
-        "Pedido iniciado | user_id=%s tipo=%s fila=%s",
+        "Pedido iniciado | user_id=%s tipo=%s categoria=%s fila=%s",
         user.id,
         tipo,
+        categoria_gemini(tipo),
         FILA_GEMINI.pendentes,
     )
     try:
@@ -444,9 +374,6 @@ async def _executar_com_fila_sob_demanda(
             time.perf_counter() - inicio,
         )
         return resultado, True
-    except asyncio.CancelledError:
-        await asyncio.shield(_estornar_limite(user.id, comando_limite))
-        raise
     except Exception as exc:
         logger.exception(
             "Pedido falhou | user_id=%s tipo=%s duração=%.1fs",
@@ -454,20 +381,16 @@ async def _executar_com_fila_sob_demanda(
             tipo,
             time.perf_counter() - inicio,
         )
-        # Nada foi entregue: devolve o uso do limite diário.
-        await _estornar_limite(user.id, comando_limite)
-        try:
-            await _enviar_texto(update, _mensagem_erro_operacao(exc), TECLADO_MENU)
-        except Exception:
-            logger.exception("Falha ao avisar o usuário sobre o erro do pedido.")
+        await _enviar_texto(update, _mensagem_erro_operacao(exc), TECLADO_MENU)
         return None, False
     finally:
         await _liberar_usuario(user.id)
 
 
-def _texto_menu_inicial() -> str:
+def _texto_menu_inicial(nome_aluno: str | None = None) -> str:
+    saudacao = f"Olá, {nome_aluno}! Bem-vindo ao {NOME_BOT}!" if nome_aluno else f"Bem-vindo ao {NOME_BOT}!"
     return (
-        f"Bem-vindo ao {NOME_BOT}!\n\n"
+        f"{saudacao}\n\n"
         "• Cronogramas prontos: escolha entre Completo e Foco (o que mais cai), de 15 dias a 11 meses\n"
         "• Simulado PDF: lotes de 10 (20–90) com confirmação\n"
         "• Questões PDF: padrão ENEM 2025\n"
@@ -476,31 +399,45 @@ def _texto_menu_inicial() -> str:
         "• Corrigir Redação: grade C1–C5 calibrada\n"
         "• Corrigir Questões: texto, imagem ou PDF + suas respostas\n"
         "• /cancelar — interrompe o fluxo atual\n"
-        "• VIP Aprova 800+"
+        "• VIP Aprova 800+\n\n"
+        "🤖 Os materiais são gerados com ajuda de IA. Se der algum erro, "
+        "provavelmente é erro temporário da API e já vai ser resolvido: "
+        "é só esperar um pouco e tentar de novo. Confira sempre o gabarito.\n"
+        f"📝 Simulados: limite de {LIMITE_SIMULADOS_DIARIO} por dia, para não "
+        "sobrecarregar o servidor e não prejudicar os outros alunos. "
+        "As outras funções não têm esse limite."
     )
 
 
-def _limpar_dados_fluxo(context: ContextTypes.DEFAULT_TYPE) -> None:
-    for chave in ("crono", "simulado", "questoes", "redacao", "correcao_questoes"):
-        context.user_data.pop(chave, None)
-
-
-async def _registrar_e_limpar_estado(update: Update) -> None:
-    usuario = getattr(update, "effective_user", None)
-    if not usuario:
-        return
-
-    def _trabalho() -> None:
-        garantir_usuario(usuario.id, usuario.username, usuario.full_name)
-        limpar_estado_simulado_lote(usuario.id)
-
-    await _executar_db_seguro(_trabalho)
-
-
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await _registrar_e_limpar_estado(update)
-    _limpar_dados_fluxo(context)
-    await _enviar_texto(update, _texto_menu_inicial(), TECLADO_MENU)
+    nome_aluno = None
+    if update.effective_user:
+        garantir_usuario(update.effective_user.id, update.effective_user.username, update.effective_user.full_name)
+        limpar_estado_simulado_lote(update.effective_user.id)
+        nome_aluno = obter_nome_cadastro(update.effective_user.id)
+    for k in ("crono", "simulado", "questoes", "redacao", "correcao_questoes"):
+        context.user_data.pop(k, None)
+    if not nome_aluno:
+        await _enviar_texto(
+            update,
+            "Olá! Antes de começar, como você se chama? "
+            "Manda só o seu nome, que eu guardo aqui e te chamo por ele.",
+            ReplyKeyboardMarkup([["/menu"]], resize_keyboard=True),
+        )
+        return CADASTRO_NOME
+    await _enviar_texto(update, _texto_menu_inicial(nome_aluno), TECLADO_MENU)
+    return AGUARDANDO_OPCAO_MENU
+
+
+async def cadastro_receber_nome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    nome = " ".join(((update.message.text if update.message else "") or "").split())
+    if not (2 <= len(nome) <= 80) or not any(c.isalpha() for c in nome):
+        await _enviar_texto(update, "Manda só o seu nome, por favor. Exemplo: Maria Silva")
+        return CADASTRO_NOME
+    if update.effective_user:
+        garantir_usuario(update.effective_user.id, update.effective_user.username, update.effective_user.full_name)
+        salvar_nome_cadastro(update.effective_user.id, nome)
+    await _enviar_texto(update, _texto_menu_inicial(nome), TECLADO_MENU)
     return AGUARDANDO_OPCAO_MENU
 
 
@@ -509,19 +446,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 
 async def cmd_ajuda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    # Como /ajuda também é fallback no meio de um fluxo, encerra o fluxo atual
-    # em vez de deixar estado órfão para a próxima mensagem.
-    await _registrar_e_limpar_estado(update)
-    _limpar_dados_fluxo(context)
     await _enviar_texto(update, montar_mensagem_menu_rapido(), TECLADO_MENU)
     return AGUARDANDO_OPCAO_MENU
 
 
 async def cancelar_fluxo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    _limpar_dados_fluxo(context)
-    usuario = getattr(update, "effective_user", None)
-    if usuario:
-        await _executar_db_seguro(limpar_estado_simulado_lote, usuario.id)
+    for chave in ("crono", "simulado", "questoes", "redacao", "correcao_questoes"):
+        context.user_data.pop(chave, None)
+    if update.effective_user:
+        limpar_estado_simulado_lote(update.effective_user.id)
     await _enviar_texto(update, "Fluxo cancelado. Use /menu para começar outro pedido.", TECLADO_MENU)
     return AGUARDANDO_OPCAO_MENU
 
@@ -550,16 +483,8 @@ async def crono_receber_periodo(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return CRONO_PERIODO
 
-    try:
-        tamanho = caminho_pdf.stat().st_size if caminho_pdf.is_file() else -1
-    except OSError:
-        tamanho = -1
-    if tamanho < 0 or tamanho > MAX_DOCUMENTO_TELEGRAM:
-        logger.error(
-            "PDF de cronograma indisponível ou grande demais: %s (%s bytes)",
-            caminho_pdf,
-            tamanho,
-        )
+    if not caminho_pdf.is_file():
+        logger.error("PDF de cronograma não encontrado: %s", caminho_pdf)
         await _enviar_texto(
             update,
             "Esse cronograma está temporariamente indisponível. Avise a equipe para verificar os arquivos.",
@@ -567,85 +492,14 @@ async def crono_receber_periodo(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return AGUARDANDO_OPCAO_MENU
 
-    await _enviar_acao(update)
-    chave_arquivo = rotulo.casefold()
-    file_id = None
-    try:
-        file_id = await asyncio.to_thread(obter_id_documento_telegram, chave_arquivo)
-    except Exception:
-        logger.exception("Falha ao consultar o cache de cronogramas do Telegram.")
-
-    if file_id:
-        try:
-            await update.message.reply_document(
-                document=file_id,
-                caption=_legenda(f"Cronograma pronto: {rotulo}."),
-                reply_markup=TECLADO_MENU,
-            )
-            logger.info("Cronograma enviado pelo cache do Telegram: %s", rotulo)
-            return AGUARDANDO_OPCAO_MENU
-        except BadRequest as exc:
-            logger.warning(
-                "file_id de cronograma rejeitado pelo Telegram; reenviando o PDF local: "
-                "%s detalhe=%s",
-                rotulo,
-                str(exc),
-            )
-            try:
-                await asyncio.to_thread(remover_id_documento_telegram, chave_arquivo)
-            except Exception:
-                logger.exception("Falha ao remover file_id inválido do cronograma.")
-
-    try:
-        conteudo = await asyncio.to_thread(caminho_pdf.read_bytes)
-        mensagem_enviada = await update.message.reply_document(
-            document=InputFile(io.BytesIO(conteudo), filename=caminho_pdf.name),
-            caption=_legenda(f"Cronograma pronto: {rotulo}."),
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+    with caminho_pdf.open("rb") as arquivo_pdf:
+        await update.message.reply_document(
+            document=InputFile(arquivo_pdf, filename=caminho_pdf.name),
+            caption=anexar_menu_rodape(f"Cronograma pronto: {rotulo}."),
             reply_markup=TECLADO_MENU,
         )
-        documento = getattr(mensagem_enviada, "document", None)
-        novo_file_id = getattr(documento, "file_id", None)
-        if isinstance(novo_file_id, str) and novo_file_id:
-            try:
-                await asyncio.to_thread(
-                    salvar_id_documento_telegram,
-                    chave_arquivo,
-                    novo_file_id,
-                )
-            except Exception:
-                logger.exception("Falha ao salvar file_id do cronograma: %s", rotulo)
-    except Exception:
-        logger.exception("Falha ao enviar cronograma: %s", caminho_pdf)
-        await _enviar_texto(
-            update,
-            "Não consegui enviar esse cronograma agora. Tente novamente em instantes.",
-            TECLADO_MENU,
-        )
     return AGUARDANDO_OPCAO_MENU
-
-
-def _nivel_reconhecido(texto: str | None) -> str | None:
-    """Só aceita nível de verdade; qualquer outro texto não vira 'Misto'."""
-    chave = _sem_acento(texto or "")
-    if not re.search(r"\b(facil|medio|dificil|misto)\b", chave):
-        return None
-    return resolver_nivel_dificuldade(texto)
-
-
-def _inteiro_cfg(valor: Any, padrao: int) -> int:
-    if isinstance(valor, bool):
-        return padrao
-    try:
-        return int(valor)
-    except (TypeError, ValueError):
-        return padrao
-
-
-def _quantidade_entregue(resumo: str, padrao: int) -> int:
-    parcial = re.search(r"\((\d+) de \d+(?: questões)?\)", str(resumo or ""))
-    if not parcial:
-        return padrao
-    return max(1, min(padrao, int(parcial.group(1))))
 
 
 async def iniciar_simulado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -655,9 +509,8 @@ async def iniciar_simulado(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def simulado_receber_tema(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    tema = _texto_entrada(update)
+    tema = (update.message.text or "").strip()
     if not tema:
-        await _enviar_texto(update, "Digite a área, matéria ou assunto do simulado.")
         return SIMULADO_TEMA
     context.user_data.setdefault("simulado", {})["tema"] = tema
     await _enviar_texto(
@@ -681,18 +534,10 @@ async def simulado_receber_qtd(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def _enviar_lote_simulado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     cfg = context.user_data.get("simulado") or {}
-    tema = " ".join(str(cfg.get("tema") or "ENEM").split())[:300] or "ENEM"
-    qtd = _inteiro_cfg(cfg.get("qtd"), 10)
+    tema = cfg.get("tema") or "ENEM"
+    qtd = int(cfg.get("qtd", 10))
     nivel = cfg.get("nivel") or "Misto (Fácil, Médio e Difícil)"
-    proxima = _inteiro_cfg(cfg.get("proxima"), 1)
-    if not (1 <= qtd <= MAX_SIMULADO) or not (1 <= proxima <= qtd):
-        context.user_data.pop("simulado", None)
-        await _enviar_texto(
-            update,
-            "Esse pedido expirou ou ficou inconsistente. Comece um novo simulado pelo menu.",
-            TECLADO_MENU,
-        )
-        return AGUARDANDO_OPCAO_MENU
+    proxima = int(cfg.get("proxima") or 1)
     usar_lotes_10 = qtd > TAMANHO_LOTE_SIMULADO
 
     if usar_lotes_10:
@@ -703,7 +548,7 @@ async def _enviar_lote_simulado(update: Update, context: ContextTypes.DEFAULT_TY
 
     usuario = update.effective_user
     user_id = usuario.id if usuario else None
-    nome_aluno = usuario.full_name if usuario else None
+    nome_aluno = (obter_nome_cadastro(usuario.id) or usuario.full_name) if usuario else None
 
     if proxima == 1 and not await _validar_limite_pedido(
         update,
@@ -721,10 +566,8 @@ async def _enviar_lote_simulado(update: Update, context: ContextTypes.DEFAULT_TY
         qtd_envio,
     )
     if cache_hit is None:
-        if proxima == 1:
-            await _estornar_limite(user_id, "simulado")
         return SIMULADO_LOTE_CONFIRMAR if usar_lotes_10 else AGUARDANDO_OPCAO_MENU
-    await _enviar_acao(update)
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     res, ok = await _executar_com_fila_sob_demanda(
         update,
         lambda: gerar_simulado_pdf(
@@ -744,70 +587,38 @@ async def _enviar_lote_simulado(update: Update, context: ContextTypes.DEFAULT_TY
             "lote_inicial": proxima,
         },
         cache_hit=cache_hit,
-        comando_limite="simulado" if proxima == 1 else None,
     )
     if not ok or res is None:
         return SIMULADO_LOTE_CONFIRMAR if usar_lotes_10 else AGUARDANDO_OPCAO_MENU
 
-    pdf_prova, pdf_gab, resumo_geracao = res
-    quantidade_entregue = _quantidade_entregue(resumo_geracao, qtd_envio)
+    pdf_prova, pdf_gab, _ = res
+    resumo_geracao = res[2]
+    quantidade_entregue = qtd_envio
+    parcial = re.search(r"\((\d+) de \d+ questões\)", resumo_geracao)
+    if parcial:
+        quantidade_entregue = int(parcial.group(1))
     fim_entregue = proxima + quantidade_entregue - 1
     slug = _limpar_nome_arquivo(tema)
     sufixo = f"{proxima}_{fim_entregue}" if usar_lotes_10 else f"{quantidade_entregue}q"
-    documentos = [
-        (pdf_prova, f"simulado_{slug}_{sufixo}.pdf", resumo_geracao, None),
-        (
-            pdf_gab,
-            f"gabarito_{slug}_{sufixo}.pdf",
-            f"Gabarito {sufixo}",
+    await update.message.reply_document(
+        document=InputFile(pdf_prova, filename=f"simulado_{slug}_{sufixo}.pdf"),
+        caption=anexar_menu_rodape(resumo_geracao),
+    )
+    await update.message.reply_document(
+        document=InputFile(pdf_gab, filename=f"gabarito_{slug}_{sufixo}.pdf"),
+        caption=anexar_menu_rodape(f"Gabarito {sufixo}"),
+        reply_markup=(
             TECLADO_PROXIMO_LOTE
             if (usar_lotes_10 and fim_entregue < qtd)
-            else TECLADO_MENU,
+            else TECLADO_MENU
         ),
-    ]
-    enviados = 0
-    for buffer, nome_arquivo, legenda, teclado in documentos:
-        try:
-            await update.message.reply_document(
-                document=InputFile(buffer, filename=nome_arquivo),
-                caption=_legenda(legenda),
-                reply_markup=teclado,
-            )
-            enviados += 1
-        except Exception:
-            logger.exception("Falha ao enviar documento do simulado: %s", nome_arquivo)
-            break
-    if enviados == 0:
-        if proxima == 1:
-            await _estornar_limite(user_id, "simulado")
-        await _enviar_texto(
-            update,
-            "O simulado foi gerado, mas não consegui enviar o PDF. Tente novamente.",
-            TECLADO_PROXIMO_LOTE if usar_lotes_10 else TECLADO_MENU,
-        )
-        return SIMULADO_LOTE_CONFIRMAR if usar_lotes_10 else AGUARDANDO_OPCAO_MENU
-    if enviados < len(documentos):
-        # A prova já foi entregue; avançar evita gerar outro lote com a mesma
-        # numeração. O gabarito deste lote precisa ser pedido novamente.
-        await _enviar_texto(
-            update,
-            "Enviei a prova, mas o gabarito falhou no envio. Avise a equipe se precisar dele.",
-            TECLADO_PROXIMO_LOTE if (usar_lotes_10 and fim_entregue < qtd) else TECLADO_MENU,
-        )
+    )
 
     if usar_lotes_10 and fim_entregue < qtd:
         cfg["proxima"] = fim_entregue + 1
         context.user_data["simulado"] = cfg
         if user_id is not None:
-            await _executar_db_seguro(
-                salvar_estado_simulado_lote,
-                user_id,
-                tema,
-                qtd,
-                nivel,
-                fim_entregue + 1,
-                True,
-            )
+            salvar_estado_simulado_lote(user_id, tema, qtd, nivel, fim_entregue + 1, True)
         await _enviar_texto(
             update,
             f"Lote {proxima}–{fim_entregue} entregue. Responda: Quero o próximo lote.",
@@ -817,20 +628,16 @@ async def _enviar_lote_simulado(update: Update, context: ContextTypes.DEFAULT_TY
 
     context.user_data.pop("simulado", None)
     if user_id is not None:
-        await _executar_db_seguro(limpar_estado_simulado_lote, user_id)
+        limpar_estado_simulado_lote(user_id)
     return AGUARDANDO_OPCAO_MENU
 
 
 async def simulado_receber_nivel_e_gerar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    nivel = _nivel_reconhecido(_texto_entrada(update, 80))
-    if nivel is None:
-        await _enviar_texto(update, "Escolha o nível no teclado: Fácil, Médio, Difícil ou Misto.", TECLADO_NIVEL)
-        return SIMULADO_NIVEL
     cfg = context.user_data.get("simulado") or {}
-    cfg["nivel"] = nivel
+    cfg["nivel"] = resolver_nivel_dificuldade(update.message.text)
     cfg["proxima"] = 1
     context.user_data["simulado"] = cfg
-    if _inteiro_cfg(cfg.get("qtd"), 10) == 0:
+    if int(cfg.get("qtd", 10)) == 0:
         context.user_data.pop("simulado", None)
         await _enviar_texto(
             update,
@@ -864,9 +671,8 @@ async def iniciar_questoes(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def questoes_receber_tema(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    tema = _texto_entrada(update)
+    tema = (update.message.text or "").strip()
     if not tema:
-        await _enviar_texto(update, "Digite o tema ou a matéria que você quer praticar.")
         return QUESTOES_TEMA
     context.user_data.setdefault("questoes", {})["tema"] = tema
     await _enviar_texto(update, f"Quantas questões? ({MIN_QUESTOES} a {MAX_QUESTOES}).")
@@ -874,9 +680,8 @@ async def questoes_receber_tema(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def questoes_receber_qtd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    raw = _texto_entrada(update, 20)
-    # isdigit() aceita "²"/"٣", que quebram int() ou viram outro número.
-    if not re.fullmatch(r"[0-9]+", raw) or not (MIN_QUESTOES <= int(raw) <= MAX_QUESTOES):
+    raw = (update.message.text or "").strip()
+    if not raw.isdigit() or not (MIN_QUESTOES <= int(raw) <= MAX_QUESTOES):
         await _enviar_texto(update, f"Digite entre {MIN_QUESTOES} e {MAX_QUESTOES}.")
         return QUESTOES_QTD
     context.user_data.setdefault("questoes", {})["qtd"] = int(raw)
@@ -885,18 +690,10 @@ async def questoes_receber_qtd(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def questoes_receber_nivel_e_gerar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    nivel = _nivel_reconhecido(_texto_entrada(update, 80))
-    if nivel is None:
-        await _enviar_texto(update, "Escolha o nível no teclado: Fácil, Médio, Difícil ou Misto.", TECLADO_NIVEL)
-        return QUESTOES_NIVEL
     cfg = context.user_data.get("questoes") or {}
-    tema = " ".join(str(cfg.get("tema") or "ENEM").split())[:300] or "ENEM"
-    qtd = _inteiro_cfg(cfg.get("qtd"), 5)
-    if not (MIN_QUESTOES <= qtd <= MAX_QUESTOES):
-        context.user_data.pop("questoes", None)
-        await _enviar_texto(update, "Esse pedido expirou. Comece novamente pelo menu.", TECLADO_MENU)
-        return AGUARDANDO_OPCAO_MENU
-    await _enviar_acao(update)
+    tema, qtd = cfg.get("tema") or "ENEM", int(cfg.get("qtd") or 5)
+    nivel = resolver_nivel_dificuldade(update.message.text)
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     usuario = update.effective_user
     user_id = usuario.id if usuario else None
     cache_hit = await _questoes_estao_em_cache(
@@ -923,23 +720,14 @@ async def questoes_receber_nivel_e_gerar(update: Update, context: ContextTypes.D
     )
     if ok and res is not None:
         pdf_buf, resumo_geracao = res
-        entregue = _quantidade_entregue(resumo_geracao, qtd)
-        try:
-            await update.message.reply_document(
-                document=InputFile(
-                    pdf_buf,
-                    filename=f"questoes_{_limpar_nome_arquivo(tema)}_{entregue}q.pdf",
-                ),
-                caption=_legenda(resumo_geracao),
-                reply_markup=TECLADO_MENU,
-            )
-        except Exception:
-            logger.exception("Falha ao enviar PDF de questões.")
-            await _enviar_texto(
-                update,
-                "As questões foram geradas, mas não consegui enviar o PDF. Tente novamente.",
-                TECLADO_MENU,
-            )
+        await update.message.reply_document(
+            document=InputFile(
+                pdf_buf,
+                filename=f"questoes_{_limpar_nome_arquivo(tema)}_{qtd}q.pdf",
+            ),
+            caption=anexar_menu_rodape(resumo_geracao),
+            reply_markup=TECLADO_MENU,
+        )
     return AGUARDANDO_OPCAO_MENU
 
 
@@ -950,11 +738,10 @@ async def iniciar_resumo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def resumo_receber_tema_e_gerar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    assunto = _texto_entrada(update)
+    assunto = (update.message.text or "").strip()
     if not assunto:
-        await _enviar_texto(update, "Digite o assunto do resumo.")
         return RESUMO_TEMA
-    await _enviar_acao(update)
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     chave_cache = f"{VERSAO_CACHE_RESUMO}:{assunto}"
     try:
         cache_hit = await asyncio.to_thread(buscar_resumo_cache, chave_cache)
@@ -970,44 +757,13 @@ async def resumo_receber_tema_e_gerar(update: Update, context: ContextTypes.DEFA
         cache_hit=cache_hit is not None,
     )
     if ok and dados is not None:
-        try:
-            pdf_buf, _ = await asyncio.to_thread(
-                montar_pdf_resumo_de_dados, dados, assunto
-            )
-        except Exception:
-            logger.exception("Falha ao montar PDF do resumo | assunto=%s", assunto[:120])
-            await _enviar_texto(
-                update,
-                "O resumo foi gerado, mas não consegui montar o PDF. Tente novamente.",
-                TECLADO_MENU,
-            )
-            return AGUARDANDO_OPCAO_MENU
-        perguntas_raw = dados.get("exemplos_perguntas") if isinstance(dados, dict) else []
-        if isinstance(perguntas_raw, str):
-            perguntas_raw = [perguntas_raw]
-        elif not isinstance(perguntas_raw, list):
-            perguntas_raw = []
-        perguntas = [
-            str(pergunta).strip()
-            for pergunta in perguntas_raw
-            if isinstance(pergunta, (str, int, float)) and str(pergunta).strip()
-        ][:4]
-        try:
-            await update.message.reply_document(
-                document=InputFile(pdf_buf, filename=f"resumo_{_limpar_nome_arquivo(assunto)}.pdf"),
-                # Cortar depois do rodapé apagava o "/menu" da legenda.
-                caption=_legenda(
-                    f"Resumo: {assunto}\n\n" + "\n".join(f"• {p}" for p in perguntas)
-                ),
-                reply_markup=TECLADO_MENU,
-            )
-        except Exception:
-            logger.exception("Falha ao enviar PDF do resumo.")
-            await _enviar_texto(
-                update,
-                "O resumo foi gerado, mas não consegui enviar o PDF. Tente novamente.",
-                TECLADO_MENU,
-            )
+        pdf_buf, _ = montar_pdf_resumo_de_dados(dados, assunto)
+        perguntas = [str(p).strip() for p in (dados.get("exemplos_perguntas") or []) if str(p).strip()][:4]
+        await update.message.reply_document(
+            document=InputFile(pdf_buf, filename=f"resumo_{_limpar_nome_arquivo(assunto)}.pdf"),
+            caption=anexar_menu_rodape(f"Resumo: {assunto}\n\n" + "\n".join(f"• {p}" for p in perguntas))[:1020],
+            reply_markup=TECLADO_MENU,
+        )
     return AGUARDANDO_OPCAO_MENU
 
 
@@ -1017,19 +773,10 @@ async def iniciar_proposta(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def proposta_receber_tema_e_gerar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    entrada = _texto_entrada(update)
-    if not entrada:
-        await _enviar_texto(
-            update,
-            "Digite um tema ou o número do eixo:\n"
-            + "\n".join(f"{k} — {v}" for k, v in EIXOS_REDACAO_OPCOES.items()),
-        )
-        return PROPOSTA_TEMA
-    numero_eixo = re.fullmatch(r"([0-9]+)[\.\)]?", entrada)
-    chave_eixo = numero_eixo.group(1) if numero_eixo else entrada
-    eixo = EIXOS_REDACAO_OPCOES.get(chave_eixo)
+    entrada = (update.message.text or "").strip()
+    eixo = EIXOS_REDACAO_OPCOES.get(entrada)
     tema = None if eixo else entrada
-    await _enviar_acao(update)
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     res, ok = await _executar_com_fila_sob_demanda(
         update,
         lambda: gerar_proposta_redacao_pdf(tema, eixo),
@@ -1037,22 +784,7 @@ async def proposta_receber_tema_e_gerar(update: Update, context: ContextTypes.DE
     )
     if ok and res is not None:
         pdf_buf, frase = res
-        try:
-            await update.message.reply_document(
-                document=InputFile(
-                    pdf_buf,
-                    filename=f"proposta_{_limpar_nome_arquivo(frase)}.pdf",
-                ),
-                caption=_legenda(f"Proposta: {frase}"),
-                reply_markup=TECLADO_MENU,
-            )
-        except Exception:
-            logger.exception("Falha ao enviar PDF da proposta.")
-            await _enviar_texto(
-                update,
-                "A proposta foi gerada, mas não consegui enviar o PDF. Tente novamente.",
-                TECLADO_MENU,
-            )
+        await update.message.reply_document(document=InputFile(pdf_buf, filename=f"proposta_{_limpar_nome_arquivo(frase)}.pdf"), caption=anexar_menu_rodape(f"Proposta: {frase}"), reply_markup=TECLADO_MENU)
     return AGUARDANDO_OPCAO_MENU
 
 
@@ -1063,9 +795,8 @@ async def iniciar_correcao_redacao(update: Update, context: ContextTypes.DEFAULT
 
 
 async def redacao_receber_tema(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    tema = _texto_entrada(update)
+    tema = (update.message.text or "").strip()
     if not tema:
-        await _enviar_texto(update, "Informe qual é o tema da redação.")
         return REDACAO_TEMA
     context.user_data.setdefault("redacao", {})["tema"] = tema
     await _enviar_texto(update, f"Tema registrado: {tema}\nEnvie o texto, foto ou PDF.")
@@ -1073,178 +804,10 @@ async def redacao_receber_tema(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 def _salvar_historico_correcao(update: Update, tema: str, dados: dict) -> None:
-    usuario = getattr(update, "effective_user", None)
-    if not usuario or not isinstance(dados, dict):
+    if not update.effective_user:
         return
-    competencias_raw = dados.get("competencias")
-    competencias = competencias_raw if isinstance(competencias_raw, list) else []
-    por_codigo: dict[str, dict[str, Any]] = {}
-    sem_codigo: list[dict[str, Any]] = []
-    for item in competencias:
-        if not isinstance(item, dict):
-            continue
-        codigo = str(item.get("codigo") or "").strip().upper()
-        if codigo in {"C1", "C2", "C3", "C4", "C5"} and codigo not in por_codigo:
-            por_codigo[codigo] = item
-        elif not codigo:
-            sem_codigo.append(item)
-    # Competência fora de ordem ia para a coluna errada, e "160/200" virava 160200.
-    notas: list[int] = []
-    for codigo in ("C1", "C2", "C3", "C4", "C5"):
-        item = por_codigo.get(codigo)
-        if item is None and sem_codigo:
-            item = sem_codigo.pop(0)
-        notas.append(_nota_para_faixa_redacao(item.get("nota")) if item else 0)
-    if por_codigo or any(notas):
-        nota_total = sum(notas)
-    else:
-        encontrado = re.search(r"-?\d+", str(dados.get("nota_total") or ""))
-        nota_total = (
-            max(0, min(1000, int(encontrado.group(0)))) if encontrado else 0
-        )
-    registrar_correcao_redacao(
-        usuario.id,
-        tema or "Redação ENEM",
-        nota_total,
-        notas,
-    )
-
-
-async def _entregar_correcao_redacao(
-    update: Update,
-    tema: str,
-    dados: dict[str, Any],
-) -> int:
-    usuario = getattr(update, "effective_user", None)
-    user_id = getattr(usuario, "id", None)
-    try:
-        pdf_buf, resumo = await asyncio.to_thread(
-            montar_pdf_correcao_redacao,
-            dados,
-            tema or "Redação ENEM",
-        )
-    except Exception:
-        logger.exception("Falha ao montar PDF da correção de redação.")
-        await _estornar_limite(user_id, "correcao_redacao")
-        await _enviar_texto(
-            update,
-            "A correção foi gerada, mas não consegui montar o PDF. Envie a redação novamente.",
-        )
-        return REDACAO_ENVIO
-    try:
-        await update.message.reply_document(
-            document=InputFile(
-                pdf_buf,
-                filename="correcao_redacao_aprova800.pdf",
-            ),
-            caption=_legenda(resumo),
-            reply_markup=TECLADO_MENU,
-        )
-    except Exception:
-        logger.exception("Falha ao enviar PDF da correção de redação.")
-        await _estornar_limite(user_id, "correcao_redacao")
-        await _enviar_texto(
-            update,
-            "A correção foi gerada, mas não consegui enviar o PDF. Envie a redação novamente.",
-        )
-        return REDACAO_ENVIO
-    # Histórico só depois da entrega e sem poder derrubar o fluxo.
-    await _executar_db_seguro(_salvar_historico_correcao, update, tema, dados)
-    return AGUARDANDO_OPCAO_MENU
-
-
-_MIME_POR_EXTENSAO = {
-    ".pdf": "application/pdf",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-
-
-async def _baixar_midia_compativel(
-    update: Update,
-    estado_retorno: int,
-    teclado: ReplyKeyboardMarkup | None = None,
-) -> tuple[bytes, str] | None:
-    """Valida formato e tamanho antes de baixar; devolve (bytes, mime)."""
-    msg = getattr(update, "message", None)
-    if msg is None:
-        return None
-    foto = getattr(msg, "photo", None)
-    documento = getattr(msg, "document", None)
-    if foto:
-        maior = foto[-1]
-        tamanho = getattr(maior, "file_size", None)
-        if isinstance(tamanho, int) and tamanho > MAX_BYTES_MIDIA_GEMINI:
-            await _enviar_texto(
-                update,
-                "Essa foto é grande demais. Envie uma imagem de até 15 MB.",
-                teclado,
-            )
-            return None
-        mime_type = "image/jpeg"
-        origem = maior
-    elif documento:
-        mime_type = (getattr(documento, "mime_type", None) or "").split(";", 1)[0].strip().lower()
-        if not mime_type:
-            nome = str(getattr(documento, "file_name", None) or "").lower()
-            mime_type = next(
-                (
-                    mime
-                    for extensao, mime in _MIME_POR_EXTENSAO.items()
-                    if nome.endswith(extensao)
-                ),
-                "",
-            )
-        if mime_type != "application/pdf" and not mime_type.startswith("image/"):
-            await _enviar_texto(
-                update,
-                "Esse formato não é compatível. Envie foto ou PDF.",
-                teclado,
-            )
-            return None
-        tamanho = getattr(documento, "file_size", None)
-        if isinstance(tamanho, int) and tamanho > MAX_BYTES_MIDIA_GEMINI:
-            await _enviar_texto(
-                update,
-                "Esse arquivo é grande demais. Envie foto ou PDF de até 15 MB.",
-                teclado,
-            )
-            return None
-        origem = documento
-    else:
-        await _enviar_texto(update, "Envie o texto, uma foto ou um PDF.", teclado)
-        return None
-    try:
-        arquivo = await origem.get_file()
-        buffer = io.BytesIO()
-        await arquivo.download_to_memory(out=buffer)
-    except Exception:
-        logger.exception("Falha ao baixar mídia enviada pelo usuário.")
-        await _enviar_texto(
-            update,
-            "Não consegui baixar o arquivo enviado. Tente novamente.",
-            teclado,
-        )
-        return None
-    conteudo = buffer.getvalue()
-    if not conteudo:
-        await _enviar_texto(
-            update,
-            "O arquivo enviado está vazio. Tente novamente.",
-            teclado,
-        )
-        return None
-    if len(conteudo) > MAX_BYTES_MIDIA_GEMINI:
-        await _enviar_texto(
-            update,
-            "Esse arquivo é grande demais. Envie foto ou PDF de até 15 MB.",
-            teclado,
-        )
-        return None
-    return conteudo, mime_type
+    notas = [int(re.sub(r"\D", "", str(c.get("nota") or "0")) or "0") for c in (dados.get("competencias") or []) if isinstance(c, dict)]
+    registrar_correcao_redacao(update.effective_user.id, tema or "Redação ENEM", int(dados.get("nota_total") or sum(notas)), notas)
 
 
 async def redacao_receber_texto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1252,52 +815,36 @@ async def redacao_receber_texto(update: Update, context: ContextTypes.DEFAULT_TY
     if len(texto) < 80:
         await _enviar_texto(update, "Envie o texto completo (ou foto/PDF).")
         return REDACAO_ENVIO
-    if not await _validar_limite_pedido(
-        update,
-        "correcao_redacao",
-        LIMITE_CORRECOES_REDACAO_DIARIO,
-        COOLDOWN_CORRECAO_REDACAO_SEGUNDOS,
-    ):
-        return REDACAO_ENVIO
-    tema = " ".join(
-        str((context.user_data.get("redacao") or {}).get("tema") or "").split()
-    )[:300]
-    await _enviar_acao(update)
+    tema = (context.user_data.get("redacao") or {}).get("tema") or ""
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     dados, ok = await _executar_com_fila_sob_demanda(
         update,
         lambda: corrigir_redacao_estruturada_texto(texto, tema),
         tipo="correção de redação",
         payload={"tema": tema[:120], "caracteres": len(texto)},
-        comando_limite="correcao_redacao",
     )
     if ok and dados is not None:
-        return await _entregar_correcao_redacao(update, tema, dados)
-    return REDACAO_ENVIO
+        _salvar_historico_correcao(update, tema, dados)
+        pdf_buf, resumo = montar_pdf_correcao_redacao(dados, tema or "Redação ENEM")
+        await update.message.reply_document(document=InputFile(pdf_buf, filename="correcao_redacao_aprova800.pdf"), caption=anexar_menu_rodape(resumo[:900]), reply_markup=TECLADO_MENU)
+    return AGUARDANDO_OPCAO_MENU
 
 
 async def redacao_receber_midia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    msg = getattr(update, "message", None)
-    if msg is None:
+    msg = update.message
+    tema = (context.user_data.get("redacao") or {}).get("tema") or (msg.caption or "").strip()
+    dados_bytes, mime_type = None, "image/jpeg"
+    if msg.photo:
+        buf = io.BytesIO()
+        await (await msg.photo[-1].get_file()).download_to_memory(out=buf)
+        dados_bytes = buf.getvalue()
+    elif msg.document:
+        buf = io.BytesIO()
+        await (await msg.document.get_file()).download_to_memory(out=buf)
+        dados_bytes, mime_type = buf.getvalue(), msg.document.mime_type or "application/pdf"
+    if not dados_bytes:
         return REDACAO_ENVIO
-    tema = " ".join(
-        str(
-            (context.user_data.get("redacao") or {}).get("tema")
-            or getattr(msg, "caption", None)
-            or ""
-        ).split()
-    )[:300]
-    baixado = await _baixar_midia_compativel(update, REDACAO_ENVIO)
-    if baixado is None:
-        return REDACAO_ENVIO
-    dados_bytes, mime_type = baixado
-    if not await _validar_limite_pedido(
-        update,
-        "correcao_redacao",
-        LIMITE_CORRECOES_REDACAO_DIARIO,
-        COOLDOWN_CORRECAO_REDACAO_SEGUNDOS,
-    ):
-        return REDACAO_ENVIO
-    await _enviar_acao(update)
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     dados, ok = await _executar_com_fila_sob_demanda(
         update,
         lambda: corrigir_redacao_estruturada_midia(dados_bytes, mime_type, tema),
@@ -1307,11 +854,12 @@ async def redacao_receber_midia(update: Update, context: ContextTypes.DEFAULT_TY
             "mime_type": mime_type,
             "bytes": len(dados_bytes),
         },
-        comando_limite="correcao_redacao",
     )
     if ok and dados is not None:
-        return await _entregar_correcao_redacao(update, tema, dados)
-    return REDACAO_ENVIO
+        _salvar_historico_correcao(update, tema, dados)
+        pdf_buf, resumo = montar_pdf_correcao_redacao(dados, tema or "Redação ENEM")
+        await update.message.reply_document(document=InputFile(pdf_buf, filename="correcao_redacao_aprova800.pdf"), caption=anexar_menu_rodape(resumo[:900]), reply_markup=TECLADO_MENU)
+    return AGUARDANDO_OPCAO_MENU
 
 
 async def iniciar_correcao_questoes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1329,7 +877,7 @@ async def _processar_correcao_questoes(
     update: Update,
     gerar_dados: Callable[[], dict[str, Any]],
 ) -> int:
-    await _enviar_acao(update)
+    await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     dados, ok = await _executar_com_fila_sob_demanda(
         update,
         gerar_dados,
@@ -1338,27 +886,16 @@ async def _processar_correcao_questoes(
     if not ok or dados is None:
         return CORRECAO_QUESTOES_ENVIO
     try:
-        pdf_buf, resumo = await asyncio.to_thread(
-            montar_pdf_correcao_questoes, dados
-        )
-    except Exception:
+        pdf_buf, resumo = montar_pdf_correcao_questoes(dados)
+    except SimuladoError:
         logger.exception("Os dados da correção não puderam ser usados para montar o PDF.")
         await _enviar_texto(update, MENSAGEM_SERVIDOR_OCUPADO, TECLADO_MENU)
-        return CORRECAO_QUESTOES_ENVIO
-    try:
-        await update.message.reply_document(
-            document=InputFile(pdf_buf, filename="correcao_questoes_aprova800.pdf"),
-            caption=_legenda(resumo),
-            reply_markup=TECLADO_MENU,
-        )
-    except Exception:
-        logger.exception("Falha ao enviar PDF da correção de questões.")
-        await _enviar_texto(
-            update,
-            "A correção foi gerada, mas não consegui enviar o PDF. Envie novamente.",
-            ReplyKeyboardMarkup([["/cancelar"], ["/menu"]], resize_keyboard=True),
-        )
-        return CORRECAO_QUESTOES_ENVIO
+        return AGUARDANDO_OPCAO_MENU
+    await update.message.reply_document(
+        document=InputFile(pdf_buf, filename="correcao_questoes_aprova800.pdf"),
+        caption=anexar_menu_rodape(resumo[:900]),
+        reply_markup=TECLADO_MENU,
+    )
     return AGUARDANDO_OPCAO_MENU
 
 
@@ -1384,21 +921,32 @@ async def correcao_questoes_receber_midia(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> int:
-    msg = getattr(update, "message", None)
-    if msg is None:
+    msg = update.message
+    if msg.photo:
+        mime_type = "image/jpeg"
+        arquivo = await msg.photo[-1].get_file()
+    elif msg.document:
+        mime_type = (msg.document.mime_type or "").split(";", 1)[0].lower()
+        if mime_type != "application/pdf" and not mime_type.startswith("image/"):
+            await _enviar_texto(
+                update,
+                "Esse formato não é compatível. Envie as questões e suas respostas em PDF ou imagem.",
+                ReplyKeyboardMarkup([["/cancelar"], ["/menu"]], resize_keyboard=True),
+            )
+            return CORRECAO_QUESTOES_ENVIO
+        arquivo = await msg.document.get_file()
+    else:
         return CORRECAO_QUESTOES_ENVIO
-    baixado = await _baixar_midia_compativel(
-        update,
-        CORRECAO_QUESTOES_ENVIO,
-        ReplyKeyboardMarkup([["/cancelar"], ["/menu"]], resize_keyboard=True),
-    )
-    if baixado is None:
+
+    buffer = io.BytesIO()
+    await arquivo.download_to_memory(out=buffer)
+    conteudo = buffer.getvalue()
+    if not conteudo:
+        await _enviar_texto(update, "Não consegui ler o arquivo enviado. Tente novamente ou use /cancelar.")
         return CORRECAO_QUESTOES_ENVIO
-    conteudo, mime_type = baixado
-    legenda = " ".join(str(getattr(msg, "caption", None) or "").split())[:1000]
     return await _processar_correcao_questoes(
         update,
-        lambda: corrigir_questoes_estruturadas_midia(conteudo, mime_type, legenda),
+        lambda: corrigir_questoes_estruturadas_midia(conteudo, mime_type, msg.caption or ""),
     )
 
 
@@ -1408,30 +956,26 @@ async def enviar_vip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 
 async def rotear_opcao_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    texto = _sem_acento(_texto_entrada(update, 200))
-    if texto in ("menu", "/menu", "inicio"):
+    texto = (update.message.text or "").strip().lower()
+    if texto in ("menu", "/menu", "inicio", "início"):
         return await cmd_menu(update, context)
-    if texto in ("ajuda", "/ajuda"):
-        return await cmd_ajuda(update, context)
     if "cronograma" in texto:
         return await iniciar_cronograma(update, context)
-    # "corrigir questões" e "proposta de redação" precisam vir antes das
-    # regras genéricas de questões/redação.
-    if "corrigir" in texto and "quest" in texto:
-        return await iniciar_correcao_questoes(update, context)
-    if "proposta" in texto:
-        return await iniciar_proposta(update, context)
     if "simulado" in texto:
         return await iniciar_simulado(update, context)
+    if "corrigir" in texto and "quest" in texto:
+        return await iniciar_correcao_questoes(update, context)
     if "quest" in texto:
         return await iniciar_questoes(update, context)
     if "resumo" in texto:
         return await iniciar_resumo(update, context)
-    if "corrigir" in texto or "redacao" in texto:
+    if "proposta" in texto:
+        return await iniciar_proposta(update, context)
+    if "corrigir" in texto or "redaç" in texto or "redac" in texto:
         return await iniciar_correcao_redacao(update, context)
     if "vip" in texto:
         return await enviar_vip(update, context)
-    await _enviar_texto(update, _texto_menu_inicial(), TECLADO_MENU)
+    await _enviar_texto(update, _texto_menu_inicial(obter_nome_cadastro(update.effective_user.id) if update.effective_user else None), TECLADO_MENU)
     return AGUARDANDO_OPCAO_MENU
 
 
@@ -1439,7 +983,7 @@ async def _monitorar_status_periodico() -> None:
     while True:
         logger.info(
             "Status do bot | pedidos=%s ativos=%s limite=%s concluídos=%s "
-            "falhas_api=%s retries=%s usuários_processando=%s sobrecarga=%s",
+            "falhas_api=%s retries=%s usuários_processando=%s sobrecarga=%s ativas_categoria=%s",
             FILA_GEMINI.pendentes,
             FILA_GEMINI.ativas,
             FILA_GEMINI.max_concorrencia,
@@ -1448,6 +992,7 @@ async def _monitorar_status_periodico() -> None:
             FILA_GEMINI.retries,
             len(USUARIOS_EM_PROCESSO),
             FILA_GEMINI.em_sobrecarga,
+            FILA_GEMINI.ativas_por_categoria,
         )
         await asyncio.sleep(INTERVALO_STATUS_SEGUNDOS)
 
@@ -1462,36 +1007,17 @@ async def _iniciar_monitoramento(application: Application) -> None:
 
 async def _parar_monitoramento(application: Application) -> None:
     tarefa = application.bot_data.pop("monitor_status", None)
-    try:
-        if tarefa is not None and not tarefa.done():
-            tarefa.cancel()
-            try:
-                await tarefa
-            except asyncio.CancelledError:
-                pass
-    finally:
-        await FILA_GEMINI.parar()
-
-
-async def _tratar_erro_global(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.exception(
-        "Erro não tratado em handler | update=%s",
-        type(update).__name__,
-        exc_info=context.error,
-    )
-    if isinstance(update, Update):
+    if tarefa is not None and not tarefa.done():
+        tarefa.cancel()
         try:
-            await _enviar_texto(
-                update,
-                "Algo deu errado por aqui. Use /menu para começar novamente.",
-                TECLADO_MENU,
-            )
-        except Exception:
-            logger.exception("Falha ao avisar o usuário sobre erro não tratado.")
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+    await FILA_GEMINI.parar()
 
 
 def main() -> None:
-    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN não configurada no .env.")
     init_db()
@@ -1506,9 +1032,6 @@ def main() -> None:
         .token(token)
         .request(HTTPXRequest(**request_options))
         .get_updates_request(HTTPXRequest(**request_options))
-        # Sem isto, um pedido longo de um usuário bloqueia todos os outros,
-        # mesmo com a fila Gemini configurada para concorrência.
-        .concurrent_updates(True)
         .post_init(_iniciar_monitoramento)
         .post_shutdown(_parar_monitoramento)
         .build()
@@ -1524,6 +1047,7 @@ def main() -> None:
         ],
         states={
             AGUARDANDO_OPCAO_MENU: [MessageHandler(filters.TEXT & ~filters.COMMAND, rotear_opcao_menu)],
+            CADASTRO_NOME: [MessageHandler(filters.TEXT & ~filters.COMMAND, cadastro_receber_nome)],
             CRONO_PERIODO: [MessageHandler(filters.TEXT & ~filters.COMMAND, crono_receber_periodo)],
             SIMULADO_TEMA: [MessageHandler(filters.TEXT & ~filters.COMMAND, simulado_receber_tema)],
             SIMULADO_QTD: [MessageHandler(filters.TEXT & ~filters.COMMAND, simulado_receber_qtd)],
@@ -1548,13 +1072,10 @@ def main() -> None:
             CommandHandler("cancelar", cancelar_fluxo),
             CommandHandler("menu", cmd_menu),
             CommandHandler("start", cmd_start),
-            CommandHandler("ajuda", cmd_ajuda),
-            CommandHandler("corrigir_questoes", iniciar_correcao_questoes),
         ],
         per_message=False,
     )
     app.add_handler(conv)
-    app.add_error_handler(_tratar_erro_global)
     logger.info("%s iniciado.", NOME_BOT)
     app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=5)
 

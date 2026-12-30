@@ -1,12 +1,13 @@
 from __future__ import annotations
+
 import asyncio
 import json
 import logging
 import math
 import os
 import random
-import re
 import threading
+import re
 import time
 import unicodedata
 from collections import deque
@@ -37,10 +38,9 @@ for _logger_name in (
 MODEL_ID = "gemini-3.5-flash-lite"
 MODELOS_FALLBACK = ["gemini-3.1-flash-lite"]
 MIN_RESOLUCAO_CORRECAO_QUESTOES = 100
-MAX_BYTES_MIDIA_GEMINI = 15 * 1024 * 1024
 NOME_BOT = "Aprova 800+"
 COMANDO_MENU = "/menu"
-VERSAO_CACHE_RESUMO = "resumo-v3"
+VERSAO_CACHE_RESUMO = "resumo-v2"
 
 MENSAGEM_SERVIDOR_OCUPADO = (
     "Não foi possível concluir o pedido. O serviço de IA pode estar temporariamente "
@@ -79,10 +79,8 @@ T = TypeVar("T")
 
 def codigo_erro_provedor(erro: Exception) -> int | None:
     codigo = getattr(erro, "code", None) or getattr(erro, "status_code", None)
-    if isinstance(codigo, int) and not isinstance(codigo, bool):
+    if isinstance(codigo, int):
         return codigo
-    if isinstance(codigo, str) and codigo.strip().isdigit():
-        return int(codigo.strip())
     encontrado = re.search(r"\b(400|401|403|404|408|429|500|502|503|504)\b", str(erro))
     return int(encontrado.group(1)) if encontrado else None
 
@@ -226,6 +224,60 @@ def config_texto(temperature: float = 0.4) -> types.GenerateContentConfig:
     )
 
 
+# Gargalo controlado: teto simultâneo, prioridade (menor = antes) e timeout
+# de execução por categoria. Simulado nunca ocupa todos os workers.
+REGRAS_CATEGORIA_GEMINI: dict[str, dict[str, float]] = {
+    "redacao": {"teto": 2, "prioridade": 1, "timeout_s": 600},
+    "resumo": {"teto": 2, "prioridade": 1, "timeout_s": 600},
+    "proposta": {"teto": 2, "prioridade": 1, "timeout_s": 600},
+    "questoes": {"teto": 2, "prioridade": 2, "timeout_s": 240},
+    "correcao_questoes": {"teto": 2, "prioridade": 2, "timeout_s": 300},
+    "simulado": {"teto": 1, "prioridade": 3, "timeout_s": 900},
+    "geral": {"teto": 2, "prioridade": 2, "timeout_s": 300},
+}
+
+# Tempo realista exibido ao aluno (segundos, sem fila). Simulado/questões
+# demoram mais porque a IA gera e valida questão por questão; o resto é
+# uma chamada só e volta bem mais rápido.
+TEMPO_BASE_CATEGORIA_S: dict[str, float] = {
+    "simulado": 180.0,        # por lote de até 10 questões
+    "questoes": 150.0,
+    "correcao_questoes": 90.0,
+    "redacao": 75.0,
+    "resumo": 60.0,
+    "proposta": 45.0,
+    "geral": 60.0,
+}
+
+
+def categoria_gemini(tipo: str) -> str:
+    """Normaliza o ``tipo`` livre do bot para uma categoria da fila."""
+    texto = unicodedata.normalize("NFKD", tipo or "")
+    texto = "".join(c for c in texto if not unicodedata.combining(c)).casefold()
+    if "simulado" in texto:
+        return "simulado"
+    if "correcao" in texto and "quest" in texto:
+        return "correcao_questoes"
+    if "redacao" in texto:
+        return "redacao"
+    if "proposta" in texto:
+        return "proposta"
+    if "resumo" in texto:
+        return "resumo"
+    if "quest" in texto:
+        return "questoes"
+    return "geral"
+
+
+def regras_categoria_gemini(tipo: str, lotes: int = 1) -> dict[str, float]:
+    regras = dict(REGRAS_CATEGORIA_GEMINI[categoria_gemini(tipo)])
+    if categoria_gemini(tipo) == "simulado":
+        # Simulado é sequencial por lote: timeout cresce com o tamanho,
+        # mas o teto de 1 simultâneo continua valendo.
+        regras["timeout_s"] = min(1800.0, 240.0 + 120.0 * max(1, lotes))
+    return regras
+
+
 @dataclass
 class _TarefaFilaGemini:
     tarefa_id: int
@@ -236,6 +288,10 @@ class _TarefaFilaGemini:
     payload: dict[str, Any]
     lotes: int
     max_tentativas: int
+    categoria: str = "geral"
+    prioridade: int = 2
+    timeout_s: float = 300.0
+    sequencia: int = 0
 
 
 class FilaSobrecargaGemini:
@@ -249,19 +305,19 @@ class FilaSobrecargaGemini:
     ):
         if not math.isfinite(intervalo_minimo_s) or not 0 <= intervalo_minimo_s <= 60:
             raise ValueError("O intervalo mínimo deve estar entre 0 e 60 segundos.")
-        if isinstance(max_concorrencia, bool) or not isinstance(max_concorrencia, int):
-            raise ValueError("A concorrência máxima precisa ser um inteiro.")
-        if not math.isfinite(float(estimativa_inicial_s)):
-            raise ValueError("A estimativa inicial precisa ser um número finito.")
         self._max_concorrencia = max(1, max_concorrencia)
         self._intervalo_minimo_s = intervalo_minimo_s
-        # Primitivas asyncio só nascem dentro do loop (iniciar): criá-las aqui
-        # quebra em Python 3.9 e ao reutilizar a fila após fechar um loop.
-        self._semaforo: asyncio.Semaphore | None = None
-        self._lock: asyncio.Lock | None = None
-        self._start_lock: asyncio.Lock | None = None
-        self._rate_lock: asyncio.Lock | None = None
-        self._fila: asyncio.Queue[_TarefaFilaGemini] | None = None
+        # Primitivas asyncio nascem em iniciar(), dentro do loop: criá-las
+        # aqui quebra ao reutilizar a fila em outro loop (testes/reinício).
+        self._semaforo = None
+        self._lock = None
+        self._start_lock = None
+        self._rate_lock = None
+        self._primitivas_lock = threading.Lock()
+        self._fila: list[_TarefaFilaGemini] | None = None
+        self._condicao_fila = None
+        self._ativas_por_categoria: dict[str, int] = {}
+        self._sequencia = 0
         self._workers: list[asyncio.Task[None]] = []
         self._tarefas_reagendadas: set[asyncio.Task[None]] = set()
         self._tarefas: dict[int, _TarefaFilaGemini] = {}
@@ -273,6 +329,7 @@ class FilaSobrecargaGemini:
         self._falhas = 0
         self._retries = 0
         self._duracoes: deque[float] = deque(maxlen=12)
+        self._duracoes_por_categoria: dict[str, deque[float]] = {}
         self._estimativa_base = max(3.0, float(estimativa_inicial_s))
         self._cooldown_ate = 0.0
 
@@ -283,6 +340,10 @@ class FilaSobrecargaGemini:
     @property
     def ativas(self) -> int:
         return self._ativas
+
+    @property
+    def ativas_por_categoria(self) -> dict[str, int]:
+        return dict(self._ativas_por_categoria)
 
     @property
     def concluidas(self) -> int:
@@ -308,17 +369,25 @@ class FilaSobrecargaGemini:
     def em_sobrecarga(self) -> bool:
         return time.monotonic() < self._cooldown_ate
 
-    def estimar_segundos(self, lotes: int = 1, posicao: int | None = None) -> int:
-        media = sum(self._duracoes) / len(self._duracoes) if self._duracoes else self._estimativa_base
-        agora = time.monotonic()
-        cooldown_restante = max(0.0, self._cooldown_ate - agora)
-        pedidos = max(1, posicao if posicao is not None else self._pendentes)
-        chamadas = pedidos * max(1, lotes)
-        rodadas_concorrentes = math.ceil(chamadas / self._max_concorrencia)
-        espera_processamento = rodadas_concorrentes * media
-        espera_intervalo = max(0, chamadas - 1) * self._intervalo_minimo_s
-        total = cooldown_restante + max(espera_processamento, espera_intervalo)
-        return max(1, min(3600, int(math.ceil(total))))
+    def estimar_segundos(
+        self, lotes: int = 1, posicao: int | None = None, tipo: str = "geral"
+    ) -> int:
+        categoria = categoria_gemini(tipo)
+        base = TEMPO_BASE_CATEGORIA_S[categoria]
+        if categoria == "simulado":
+            base *= max(1, lotes)
+        medidas = self._duracoes_por_categoria.get(categoria)
+        if medidas:
+            # Mistura o tempo real medido com a base, sem deixar a estimativa
+            # ficar absurda por causa de uma chamada fora da curva.
+            media_real = sum(medidas) / len(medidas)
+            base = min(max(0.6 * base, 0.5 * base + 0.5 * media_real), 2.0 * base)
+        pedidos_na_frente = max(0, (posicao or 1) - 1)
+        teto = int(REGRAS_CATEGORIA_GEMINI[categoria]["teto"])
+        espera_fila = pedidos_na_frente * (base / max(1, teto))
+        cooldown_restante = max(0.0, self._cooldown_ate - time.monotonic())
+        total = cooldown_restante + espera_fila + base
+        return max(15, min(3600, int(math.ceil(total))))
 
     def registrar_sobrecarga(self, segundos_extra: float = 3.0) -> None:
         alvo = time.monotonic() + max(2.0, min(12.0, segundos_extra))
@@ -326,25 +395,22 @@ class FilaSobrecargaGemini:
             self._cooldown_ate = alvo
 
     async def iniciar(self) -> None:
-        if self._start_lock is None:
-            self._start_lock = asyncio.Lock()
+        with self._primitivas_lock:
+            if self._start_lock is None:
+                self._start_lock = asyncio.Lock()
+                self._lock = asyncio.Lock()
+                self._rate_lock = asyncio.Lock()
+                self._condicao_fila = asyncio.Condition()
         async with self._start_lock:
             loop = asyncio.get_running_loop()
-            if self._workers and any(
+            if self._workers and self._loop is loop and any(
                 not tarefa.done() for tarefa in self._workers
             ):
-                if self._loop is loop:
-                    return
+                return
+            if self._workers:
                 raise RuntimeError(
                     "A fila Gemini não pode ser reutilizada em outro event loop."
                 )
-            # Workers encerrados (parar/crash) não impedem reiniciar a fila.
-            self._workers = []
-            self._tarefas_reagendadas = {
-                tarefa
-                for tarefa in self._tarefas_reagendadas
-                if not tarefa.done()
-            }
 
             import database
 
@@ -359,7 +425,9 @@ class FilaSobrecargaGemini:
                 )
 
             self._loop = loop
-            self._fila = asyncio.Queue()
+            self._fila = []
+            self._condicao_fila = asyncio.Condition()
+            self._ativas_por_categoria = {}
             self._semaforo = asyncio.Semaphore(self._max_concorrencia)
             self._lock = asyncio.Lock()
             self._rate_lock = asyncio.Lock()
@@ -403,16 +471,9 @@ class FilaSobrecargaGemini:
         self._tarefas.clear()
         self._fila = None
         self._loop = None
-        self._pendentes = 0
-        self._ativas = 0
         self._start_lock = None
-        self._semaforo = None
-        self._lock = None
-        self._rate_lock = None
 
     async def _reservar_chamada(self) -> None:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
         async with self._rate_lock:
             agora = time.monotonic()
             inicio = max(agora, self._proxima_chamada_em)
@@ -421,11 +482,34 @@ class FilaSobrecargaGemini:
         if espera > 0:
             await asyncio.sleep(espera)
 
+    async def _proxima_tarefa_elegivel(self) -> _TarefaFilaGemini:
+        """Espera até existir tarefa cujo teto de categoria não estourou.
+
+        Entre as elegíveis, vence a maior prioridade; empate é FIFO.
+        Assim um 2º simulado espera sem bloquear resumo/redação atrás dele.
+        """
+        async with self._condicao_fila:
+            while True:
+                if self._fila:
+                    elegiveis = [
+                        t for t in self._fila
+                        if self._ativas_por_categoria.get(t.categoria, 0)
+                        < int(REGRAS_CATEGORIA_GEMINI[t.categoria]["teto"])
+                    ]
+                    if elegiveis:
+                        tarefa = min(elegiveis, key=lambda t: (t.prioridade, t.sequencia))
+                        self._fila.remove(tarefa)
+                        self._ativas_por_categoria[tarefa.categoria] = (
+                            self._ativas_por_categoria.get(tarefa.categoria, 0) + 1
+                        )
+                        return tarefa
+                await self._condicao_fila.wait()
+
     async def _worker(self, indice: int) -> None:
         if self._fila is None:
             raise RuntimeError("A fila Gemini precisa ser iniciada antes dos workers.")
         while True:
-            tarefa = await self._fila.get()
+            tarefa = await self._proxima_tarefa_elegivel()
             try:
                 await self._processar_tarefa(tarefa, indice)
             except asyncio.CancelledError:
@@ -440,7 +524,13 @@ class FilaSobrecargaGemini:
                 if not tarefa.futuro.done():
                     tarefa.futuro.set_exception(exc)
             finally:
-                self._fila.task_done()
+                async with self._condicao_fila:
+                    restantes = self._ativas_por_categoria.get(tarefa.categoria, 1) - 1
+                    if restantes > 0:
+                        self._ativas_por_categoria[tarefa.categoria] = restantes
+                    else:
+                        self._ativas_por_categoria.pop(tarefa.categoria, None)
+                    self._condicao_fila.notify_all()
 
     async def _processar_tarefa(
         self,
@@ -456,28 +546,30 @@ class FilaSobrecargaGemini:
                 tarefa.tarefa_id,
             )
             await self._reservar_chamada()
-            if self._semaforo is None:
-                self._semaforo = asyncio.Semaphore(self._max_concorrencia)
-            async with self._semaforo:
-                self._ativas += 1
-                inicio = time.monotonic()
-                try:
-                    resultado = await asyncio.to_thread(tarefa.func)
-                finally:
-                    self._ativas -= 1
-            duracao = time.monotonic() - inicio
+            self._ativas += 1
+            inicio = time.monotonic()
             try:
-                await asyncio.to_thread(
-                    database.concluir_tarefa_gemini,
-                    tarefa.tarefa_id,
+                resultado = await asyncio.wait_for(
+                    asyncio.to_thread(tarefa.func), timeout=tarefa.timeout_s
                 )
-            except Exception:
-                # O resultado já existe; falhar aqui descartava a resposta pronta.
-                logger.exception(
-                    "Não foi possível marcar a tarefa como concluída: tarefa_id=%s",
-                    tarefa.tarefa_id,
-                )
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                # A thread pode seguir rodando, mas o worker é liberado e
+                # não há retry: repetir duplicaria a chamada/cobrança.
+                raise RuntimeError(
+                    f"O pedido de {tarefa.tipo} passou do tempo limite de "
+                    f"{int(tarefa.timeout_s)}s e foi encerrado. Tente novamente."
+                ) from exc
+            finally:
+                self._ativas -= 1
+            duracao = time.monotonic() - inicio
+            await asyncio.to_thread(
+                database.concluir_tarefa_gemini,
+                tarefa.tarefa_id,
+            )
             self._duracoes.append(max(1.0, duracao))
+            self._duracoes_por_categoria.setdefault(
+                tarefa.categoria, deque(maxlen=12)
+            ).append(max(1.0, duracao))
             self._concluidas += 1
             logger.info(
                 "Tarefa Gemini concluída | tarefa_id=%s tipo=%s tentativa=%s "
@@ -501,18 +593,12 @@ class FilaSobrecargaGemini:
                 )
                 self.registrar_sobrecarga(espera)
                 proxima = datetime.now(timezone.utc) + timedelta(seconds=espera)
-                try:
-                    await asyncio.to_thread(
-                        database.reagendar_tarefa_gemini,
-                        tarefa.tarefa_id,
-                        str(exc),
-                        proxima,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Não foi possível persistir o reagendamento: tarefa_id=%s",
-                        tarefa.tarefa_id,
-                    )
+                await asyncio.to_thread(
+                    database.reagendar_tarefa_gemini,
+                    tarefa.tarefa_id,
+                    str(exc),
+                    proxima,
+                )
                 logger.warning(
                     "Tarefa Gemini reagendada | tarefa_id=%s tipo=%s tentativa=%s "
                     "espera=%.2fs codigo_http=%s erro=%s",
@@ -535,17 +621,11 @@ class FilaSobrecargaGemini:
             if erro_provedor_repetivel(exc):
                 erro_final = RuntimeError(mensagem_erro_provedor(exc))
                 erro_final.__cause__ = exc
-            try:
-                await asyncio.to_thread(
-                    database.falhar_tarefa_gemini,
-                    tarefa.tarefa_id,
-                    str(erro_final),
-                )
-            except Exception:
-                logger.exception(
-                    "Não foi possível persistir a falha da tarefa: tarefa_id=%s",
-                    tarefa.tarefa_id,
-                )
+            await asyncio.to_thread(
+                database.falhar_tarefa_gemini,
+                tarefa.tarefa_id,
+                str(erro_final),
+            )
             logger.error(
                 "Tarefa Gemini falhou | tarefa_id=%s tipo=%s tentativa=%s "
                 "codigo_http=%s tipo_erro=%s detalhe=%s",
@@ -564,7 +644,9 @@ class FilaSobrecargaGemini:
         await asyncio.sleep(espera)
         if self._fila is None:
             return
-        await self._fila.put(tarefa)
+        async with self._condicao_fila:
+            self._fila.append(tarefa)
+            self._condicao_fila.notify_all()
 
     async def executar(
         self,
@@ -573,12 +655,11 @@ class FilaSobrecargaGemini:
         on_sobrecarga: Callable[[int, int], Awaitable[None]] | None = None,
         max_tentativas: int = 3,
         tipo: str = "geração IA",
+        timeout_s: float | None = None,
         user_id: int | None = None,
         payload: dict[str, Any] | None = None,
     ) -> T:
         await self.iniciar()
-        if self._fila is None:
-            raise RuntimeError("A fila Gemini não está disponível.")
         import database
 
         tarefa_id, posicao = await asyncio.to_thread(
@@ -597,13 +678,24 @@ class FilaSobrecargaGemini:
             payload=payload or {},
             lotes=max(1, lotes),
             max_tentativas=max(1, max_tentativas),
+            categoria=categoria_gemini(tipo),
+            prioridade=int(regras_categoria_gemini(tipo, lotes)["prioridade"]),
+            timeout_s=float(
+                timeout_s
+                if timeout_s is not None
+                else regras_categoria_gemini(tipo, lotes)["timeout_s"]
+            ),
         )
-        if self._lock is None:
-            self._lock = asyncio.Lock()
         async with self._lock:
             self._pendentes += 1
             self._tarefas[tarefa_id] = tarefa
-        await self._fila.put(tarefa)
+        if self._fila is None:
+            raise RuntimeError("A fila Gemini não está disponível.")
+        async with self._condicao_fila:
+            self._sequencia += 1
+            tarefa.sequencia = self._sequencia
+            self._fila.append(tarefa)
+            self._condicao_fila.notify_all()
         logger.info(
             "Tarefa Gemini enfileirada | tarefa_id=%s user_id=%s tipo=%s "
             "posição=%s eta=%ss payload=%s",
@@ -611,7 +703,7 @@ class FilaSobrecargaGemini:
             user_id,
             tipo,
             posicao,
-            self.estimar_segundos(lotes=tarefa.lotes, posicao=posicao),
+            self.estimar_segundos(lotes=tarefa.lotes, posicao=posicao, tipo=tipo),
             json.dumps(tarefa.payload, ensure_ascii=False, separators=(",", ":"))[:300],
         )
         try:
@@ -619,7 +711,7 @@ class FilaSobrecargaGemini:
                 try:
                     await on_sobrecarga(
                         posicao,
-                        self.estimar_segundos(lotes=tarefa.lotes, posicao=posicao),
+                        self.estimar_segundos(lotes=tarefa.lotes, posicao=posicao, tipo=tipo),
                     )
                 except Exception:
                     logger.exception(
@@ -627,19 +719,8 @@ class FilaSobrecargaGemini:
                         tarefa_id,
                         user_id,
                     )
-            # Shield: cancelar quem aguarda não pode cancelar o futuro que o
-            # worker ainda vai concluir (geraria exceção nunca recuperada).
-            return await asyncio.shield(futuro)
-        except asyncio.CancelledError:
-            def _consumir_excecao(f: asyncio.Future) -> None:
-                if not f.cancelled():
-                    f.exception()
-
-            futuro.add_done_callback(_consumir_excecao)
-            raise
+            return await futuro
         finally:
-            if self._lock is None:
-                self._lock = asyncio.Lock()
             async with self._lock:
                 self._pendentes = max(0, self._pendentes - 1)
 
@@ -664,19 +745,16 @@ class ErroProvedorAI(AIServiceError):
 
 
 _CLIENTE_GEMINI: genai.Client | None = None
-_LOCK_CLIENTE_GEMINI = threading.Lock()
 
 
 def _cliente() -> genai.Client:
     global _CLIENTE_GEMINI
     if _CLIENTE_GEMINI is not None:
         return _CLIENTE_GEMINI
-    with _LOCK_CLIENTE_GEMINI:
-        if _CLIENTE_GEMINI is None:
-            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-            if not api_key:
-                raise AIServiceError("GEMINI_API_KEY não está configurada no ambiente.")
-            _CLIENTE_GEMINI = genai.Client(api_key=api_key)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise AIServiceError("GEMINI_API_KEY não está configurada no ambiente.")
+    _CLIENTE_GEMINI = genai.Client(api_key=api_key)
     return _CLIENTE_GEMINI
 
 
@@ -726,34 +804,7 @@ def _sanear_json_string(texto: str) -> str:
     if inicio != -1 and fim > inicio:
         limpo = limpo[inicio : fim + 1]
     limpo = _sanear_escapes_json(limpo)
-    return _remover_virgulas_finais(limpo)
-
-
-def _remover_virgulas_finais(texto: str) -> str:
-    """Remove vírgulas antes de } ou ] sem tocar em vírgulas dentro de strings."""
-    resultado: list[str] = []
-    dentro_string = False
-    escape_pendente = False
-    for indice, caractere in enumerate(texto):
-        if dentro_string:
-            resultado.append(caractere)
-            if escape_pendente:
-                escape_pendente = False
-            elif caractere == "\\":
-                escape_pendente = True
-            elif caractere == '"':
-                dentro_string = False
-            continue
-        if caractere == '"':
-            dentro_string = True
-            resultado.append(caractere)
-            continue
-        if caractere == ",":
-            resto = texto[indice + 1 :].lstrip()
-            if resto[:1] in ("}", "]"):
-                continue
-        resultado.append(caractere)
-    return "".join(resultado)
+    return re.sub(r",\s*([}\]])", r"\1", limpo)
 
 
 def _extrair_json_obj(texto: str) -> dict[str, Any]:
@@ -803,15 +854,7 @@ def _gerar_com_retry(
 
         texto = str(getattr(resposta, "text", "") or "").strip()
         if not texto:
-            # Resposta vazia/bloqueada no modelo principal ainda pode vir do fallback.
-            ultimo_erro = AIServiceError(
-                f"O modelo Gemini {modelo} retornou uma resposta vazia."
-            )
-            logger.warning(
-                "Modelo Gemini retornou resposta vazia; tentando fallback: modelo=%s",
-                modelo,
-            )
-            continue
+            raise AIServiceError(f"O modelo Gemini {modelo} retornou uma resposta vazia.")
         logger.info(
             "Resposta Gemini recebida | modelo=%s latência=%.2fs",
             modelo,
@@ -826,10 +869,6 @@ def _gerar_com_retry(
             codigo_erro_provedor(ultimo_erro),
             str(ultimo_erro)[:400],
         )
-        if isinstance(ultimo_erro, AIServiceError) and not isinstance(
-            ultimo_erro, ErroProvedorAI
-        ):
-            raise ultimo_erro
         raise ErroProvedorAI(ultimo_erro) from ultimo_erro
     raise AIServiceError("Nenhum modelo Gemini está configurado para gerar a resposta.")
 
@@ -838,7 +877,7 @@ def anexar_menu_rodape(texto: str) -> str:
     base = (texto or "").rstrip()
     if not base:
         return COMANDO_MENU
-    if base.endswith(f"Use {COMANDO_MENU} para voltar ao menu."):
+    if COMANDO_MENU in base:
         return base
     return f"{base}\n\nUse {COMANDO_MENU} para voltar ao menu."
 
@@ -916,9 +955,7 @@ ponto_forte, lacuna_principal, acao_prioritaria, evidencias_textuais), tabela_di
 
 
 def _nota_para_faixa_redacao(valor: Any) -> int:
-    if isinstance(valor, bool):
-        return 0
-    encontrado = re.search(r"-?\d+", str(valor or ""))
+    encontrado = re.search(r"\d{1,3}", str(valor or ""))
     nota_bruta = int(encontrado.group(0)) if encontrado else 0
     nota_limitada = max(0, min(200, nota_bruta))
     return min((0, 40, 80, 120, 160, 200), key=lambda faixa: abs(faixa - nota_limitada))
@@ -935,26 +972,18 @@ def _calibrar_correcao_redacao(
     comps_raw = dados.get("competencias") or []
     if not isinstance(comps_raw, list):
         comps_raw = []
-    por_codigo: dict[str, dict[str, Any]] = {}
-    for item in comps_raw:
-        if not isinstance(item, dict):
-            continue
-        codigo = str(item.get("codigo") or "").strip().upper()
-        # Código repetido: vale o primeiro; o segundo não pode virar outra competência.
-        if codigo and codigo not in por_codigo:
-            por_codigo[codigo] = item
-    usados = {id(item) for item in por_codigo.values()}
+    por_codigo = {
+        str(item.get("codigo") or "").strip().upper(): item
+        for item in comps_raw
+        if isinstance(item, dict)
+    }
     comps_limpas: list[dict[str, Any]] = []
     soma = 0
     tokens_redacao = _tokens_evidencia_redacao(texto_aluno or "")
     for idx, cod in enumerate(("C1", "C2", "C3", "C4", "C5")):
         item = por_codigo.get(cod)
         if item is None and idx < len(comps_raw) and isinstance(comps_raw[idx], dict):
-            candidato = comps_raw[idx]
-            codigo_candidato = str(candidato.get("codigo") or "").strip().upper()
-            if id(candidato) not in usados and codigo_candidato in ("", cod):
-                item = candidato
-                usados.add(id(candidato))
+            item = comps_raw[idx]
         item = item or {}
         nota_c = _nota_para_faixa_redacao(item.get("nota"))
         soma += nota_c
@@ -1052,12 +1081,7 @@ def corrigir_redacao_estruturada_texto(texto_aluno: str, tema_redacao: str = "")
 def corrigir_redacao_estruturada_midia(dados_bytes: bytes, mime_type: str, legenda_ou_nota: str = "") -> dict[str, Any]:
     if not dados_bytes:
         raise AIServiceError("O arquivo enviado está vazio.")
-    if len(dados_bytes) > MAX_BYTES_MIDIA_GEMINI:
-        raise AIServiceError("O arquivo é grande demais. Envie uma foto ou PDF de até 15 MB.")
-    tipo = (mime_type or "").split(";", 1)[0].strip().lower()
-    if tipo != "application/pdf" and not tipo.startswith("image/"):
-        raise AIServiceError("Envie a redação como foto ou PDF.")
-    parte = types.Part.from_bytes(data=dados_bytes, mime_type=tipo)
+    parte = types.Part.from_bytes(data=dados_bytes, mime_type=mime_type)
     instrucao_midia = (
         f"{_instrucao_redacao_2026_json(legenda_ou_nota)}\n"
         "Transcreva somente os trechos legíveis em evidencias_textuais. Se a imagem estiver ilegível, "
@@ -1082,11 +1106,7 @@ def _normalizar_resposta_questao(resposta: str) -> str:
 
 def _extrair_letra_alternativa(resposta: str) -> str | None:
     valor = _normalizar_chave_busca(resposta).upper().strip()
-    match = re.match(
-        r"^(?:(?:ALTERNATIVA|LETRA|RESPOSTA|GABARITO|CORRETA)\s*[:\-]?\s*)?"
-        r"([A-E])(?:$|\s*[\)\.\-:])",
-        valor,
-    )
+    match = re.match(r"^(?:ALTERNATIVA\s*)?([A-E])(?:$|\s*[\)\.\-:])", valor)
     return match.group(1) if match else None
 
 
@@ -1142,26 +1162,14 @@ def _validar_correcao_questoes(dados: dict[str, Any]) -> dict[str, Any]:
             not resposta_aluno
             or not correta
             or len(resolucao) < MIN_RESOLUCAO_CORRECAO_QUESTOES
-            or _normalizar_resposta_questao(resposta_aluno)
-            in {"nao informada", "nao identificada", "em branco", "sem resposta"}
         ):
-            # Item presente mas não corrigível entra como pendente, não some do relatório.
-            questoes.append(
-                {
-                    "numero": numero,
-                    "questao_resumida": resumo or f"Questão {numero}",
-                    "resposta_aluno": resposta_aluno or "Não identificada",
-                    "resposta_correta": correta or "Não identificável",
-                    "resolucao": resolucao
-                    or "Não foi possível corrigir este item com segurança; confira o material original.",
-                    "topico": topico or "Não identificado",
-                    "habilidade": habilidade or topico or "Não identificada",
-                    "analise_resposta": analise_resposta,
-                    "passos_resolucao": passos_resolucao,
-                    "acao_estudo": acao_estudo,
-                    "acertou": None,
-                }
-            )
+            continue
+        if _normalizar_resposta_questao(resposta_aluno) in {
+            "nao informada",
+            "nao identificada",
+            "em branco",
+            "sem resposta",
+        }:
             continue
 
         letra_aluno = _extrair_letra_alternativa(resposta_aluno)
@@ -1236,11 +1244,9 @@ def corrigir_questoes_estruturadas_texto(texto_aluno: str) -> dict[str, Any]:
     prompt = prompt_base
     ultimo_erro: AIServiceError | None = None
     for tentativa in range(2):
+        dados = _extrair_json_obj(_gerar_com_retry(prompt, config=config_json(0.2)))
         try:
-            dados = _extrair_json_obj(_gerar_com_retry(prompt, config=config_json(0.2)))
             return _validar_correcao_questoes(dados)
-        except ErroProvedorAI:
-            raise
         except AIServiceError as exc:
             ultimo_erro = exc
             if tentativa == 0:
@@ -1256,8 +1262,6 @@ def corrigir_questoes_estruturadas_midia(
     tipo = (mime_type or "").split(";", 1)[0].strip().lower()
     if not dados_bytes:
         raise AIServiceError("O arquivo enviado está vazio.")
-    if len(dados_bytes) > MAX_BYTES_MIDIA_GEMINI:
-        raise AIServiceError("O arquivo é grande demais. Envie uma foto ou PDF de até 15 MB.")
     if tipo != "application/pdf" and not tipo.startswith("image/"):
         raise AIServiceError("Envie um PDF ou uma imagem com as questões e as respostas escolhidas.")
     parte = types.Part.from_bytes(data=dados_bytes, mime_type=tipo)
@@ -1303,17 +1307,9 @@ def _validar_proposta_redacao(dados: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    checklist_raw = dados.get("checklist_planejamento")
-    if isinstance(checklist_raw, str):
-        checklist_raw = [checklist_raw]
-    elif not isinstance(checklist_raw, list):
-        checklist_raw = []
     resultado = dict(dados)
-    resultado["frase_tematica"] = frase[:300]
+    resultado["frase_tematica"] = frase
     resultado["textos_motivadores"] = motivadores
-    resultado["checklist_planejamento"] = [
-        " ".join(str(item).split()) for item in checklist_raw if str(item).strip()
-    ][:10]
     return resultado
 
 
@@ -1334,11 +1330,9 @@ Responda somente JSON válido com frase_tematica, eixo, orientacoes, textos_moti
     prompt = prompt_base
     ultimo_erro: AIServiceError | None = None
     for tentativa in range(2):
+        dados = _extrair_json_obj(_gerar_com_retry(prompt, config=config_json(0.45)))
         try:
-            dados = _extrair_json_obj(_gerar_com_retry(prompt, config=config_json(0.45)))
             return _validar_proposta_redacao(dados)
-        except ErroProvedorAI:
-            raise
         except AIServiceError as exc:
             ultimo_erro = exc
             if tentativa == 0:
@@ -1351,7 +1345,7 @@ Responda somente JSON válido com frase_tematica, eixo, orientacoes, textos_moti
 
 
 def gerar_resumo_aprofundado_subtopicos(assunto: str) -> dict[str, Any]:
-    assunto_limpo = " ".join((assunto or "").split())[:300]
+    assunto_limpo = " ".join((assunto or "").split())
     if not assunto_limpo:
         raise AIServiceError("Informe um assunto para gerar o resumo.")
 
@@ -1368,18 +1362,7 @@ def gerar_resumo_aprofundado_subtopicos(assunto: str) -> dict[str, Any]:
 
     prompt_base = f"""
 Responda de forma aprofundada, correta e diretamente útil para o ENEM sobre: "{assunto_limpo}".
-Antes de escrever, identifique o pedido principal, o verbo/ação solicitada e o recorte temático.
-Responda primeiro ao que foi perguntado; não troque uma pergunta sobre causas, mecanismos ou consequências
-por uma descrição geral do objeto, suas funções, história ou funcionamento cotidiano.
-Quando perguntarem como um evento acontece, explique os fatores que o desencadeiam e a cadeia causal;
-quando perguntarem por que ocorre, apresente causas e condições. Só mencione funções de um objeto se forem
-necessárias para explicar o mecanismo pedido. Por exemplo, numa pergunta sobre acidentes com máquinas de
-lavar, priorize mecanismos e situações que podem causar acidentes, não um catálogo de ciclos e funções.
-Produza uma resposta_direta de 2 a 4 frases que responda literalmente ao recorte da pergunta e depois
-desenvolva de 4 a 6 subtopicos, com 2 a 4 frases explicativas em cada um. O primeiro subtópico deve aprofundar
-a resposta principal; os demais devem detalhar causas, etapas, condições, evidências ou consequências
-diretamente relacionadas. Inclua 4 exemplos_perguntas úteis para verificar a compreensão do mesmo assunto.
-Não mude para uma matéria apenas associada ao assunto e não use texto genérico que serviria para qualquer tema.
+Produza de 4 a 6 subtopicos substantivos, com 2 a 4 frases explicativas em cada um, e 4 exemplos_perguntas.
 Se o pedido perguntar como usar uma obra cultural (série, filme, livro, música) na redação, responda sobre
 exatamente a obra nomeada; nunca substitua por outra obra parecida. Identifique somente fatos da obra de que
 tenha segurança. Se o título estiver ambíguo, não for reconhecido com confiança ou puder se referir a mais de
@@ -1392,7 +1375,7 @@ genéricas que serviriam para qualquer série e não invente citações.
 Use texto claro, caracteres comuns do português e notação matemática em ASCII
 (por exemplo, "maior ou igual a" em vez de símbolos especiais). Não use emojis,
 ícones, bullets, setas, caracteres decorativos ou fórmulas em LaTeX.
-Responda APENAS JSON válido com: titulo, area, resposta_direta, subtopicos (lista de subtitulo, conteudo),
+Responda APENAS JSON válido com: titulo, area, subtopicos (lista de subtitulo, conteudo),
 exemplos_perguntas, checklist_revisao. Inclua a resposta direta e a frase-modelo dentro dos subtopicos.
 """
     prompt = prompt_base
@@ -1401,32 +1384,7 @@ exemplos_perguntas, checklist_revisao. Inclua a resposta direta e a frase-modelo
     for tentativa in range(2):
         resposta = _gerar_com_retry(prompt, config=config_json(0.5))
         try:
-            candidato = _extrair_json_obj(resposta)
-            resposta_direta = " ".join(
-                str(candidato.get("resposta_direta") or "").split()
-            )
-            subtopicos = candidato.get("subtopicos")
-            subtitulos_com_conteudo = (
-                [
-                    item
-                    for item in subtopicos
-                    if isinstance(item, dict)
-                    and str(item.get("subtitulo") or "").strip()
-                    and str(item.get("conteudo") or "").strip()
-                ]
-                if isinstance(subtopicos, list)
-                else []
-            )
-            if len(resposta_direta) < 80:
-                raise AIServiceError(
-                    "O resumo não apresentou uma resposta direta e suficiente ao pedido."
-                )
-            if not 4 <= len(subtitulos_com_conteudo) <= 6:
-                raise AIServiceError(
-                    "O resumo precisa conter de quatro a seis subtópicos desenvolvidos."
-                )
-            candidato["resposta_direta"] = resposta_direta
-            dados = candidato
+            dados = _extrair_json_obj(resposta)
             break
         except AIServiceError as exc:
             ultimo_erro = exc
@@ -1437,30 +1395,21 @@ exemplos_perguntas, checklist_revisao. Inclua a resposta direta e a frase-modelo
                     str(exc)[:300],
                 )
                 prompt = (
-                    f"{prompt_base}\nA resposta anterior falhou na validação: {exc}. "
-                    "Responda diretamente ao recorte solicitado, confira os campos obrigatórios e "
-                    "gere novamente o objeto JSON completo, sem markdown."
+                    f"{prompt_base}\nA resposta anterior não era um JSON válido: {exc}. "
+                    "Gere novamente um objeto JSON completo, sem markdown."
                 )
     if dados is None:
         raise AIServiceError(
             "O Gemini não conseguiu devolver um resumo em formato válido após a correção."
         ) from ultimo_erro
 
-    perguntas_raw = dados.get("exemplos_perguntas")
-    if isinstance(perguntas_raw, str):
-        perguntas_raw = [perguntas_raw]
-    elif not isinstance(perguntas_raw, list):
-        perguntas_raw = []
     perguntas = [
         str(p).strip()
-        for p in perguntas_raw
-        if isinstance(p, (str, int, float)) and str(p).strip()
+        for p in (dados.get("exemplos_perguntas") or [])
+        if str(p).strip()
     ]
     dados["exemplos_perguntas"] = (
         perguntas if len(perguntas) >= 3 else EXEMPLOS_PERGUNTAS_RESUMO_PADRAO
     )[:4]
-    try:
-        database.salvar_resumo_cache(chave_cache, dados)
-    except Exception:
-        logger.exception("Não foi possível salvar o resumo no cache: assunto=%s", assunto_limpo[:120])
+    database.salvar_resumo_cache(chave_cache, dados)
     return dados

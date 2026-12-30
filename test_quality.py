@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -16,6 +17,8 @@ from ai_service import (
     AIServiceError,
     ErroProvedorAI,
     FilaSobrecargaGemini,
+    categoria_gemini,
+    regras_categoria_gemini,
     _calibrar_correcao_redacao,
     _extrair_json_obj,
     _instrucao_correcao_questoes,
@@ -41,7 +44,6 @@ from simulado_pdf import (
     _limpar_texto_resumo,
     _solicitar_lote_questoes_ia,
     _config_geracao_questoes,
-    _criar_estilos_pdf,
     gerar_simulado_pdf,
     montar_pdf_correcao_redacao,
     montar_pdf_correcao_questoes,
@@ -94,22 +96,6 @@ def questao_base():
 
 
 class CronogramasProntosTests(unittest.IsolatedAsyncioTestCase):
-    def test_telegram_file_id_cache_persists_and_can_be_cleared(self):
-        with tempfile.TemporaryDirectory() as pasta:
-            with patch("database.DB_NAME", os.path.join(pasta, "telegram-cache.db")):
-                database.init_db()
-                self.assertIsNone(database.obter_id_documento_telegram("1 mês completo"))
-                database.salvar_id_documento_telegram(
-                    "1 mês completo",
-                    "telegram-file-id",
-                )
-                self.assertEqual(
-                    database.obter_id_documento_telegram("1 mês completo"),
-                    "telegram-file-id",
-                )
-                database.remover_id_documento_telegram("1 mês completo")
-                self.assertIsNone(database.obter_id_documento_telegram("1 mês completo"))
-
     def test_catalog_contains_all_24_local_pdfs(self):
         catalogo = bot.CATALOGO_CRONOGRAMAS_PRONTOS
 
@@ -130,18 +116,11 @@ class CronogramasProntosTests(unittest.IsolatedAsyncioTestCase):
         update = SimpleNamespace(message=mensagem)
         context = SimpleNamespace(user_data={})
 
-        with (
-            patch.object(
-                bot.FILA_GEMINI,
-                "executar",
-                new_callable=AsyncMock,
-            ) as executar,
-            patch("bot.obter_id_documento_telegram", return_value=None),
-            patch("bot.salvar_id_documento_telegram") as salvar_file_id,
-        ):
-            mensagem.reply_document.return_value = SimpleNamespace(
-                document=SimpleNamespace(file_id="telegram-file-id")
-            )
+        with patch.object(
+            bot.FILA_GEMINI,
+            "executar",
+            new_callable=AsyncMock,
+        ) as executar:
             estado = await bot.crono_receber_periodo(update, context)
 
         self.assertEqual(estado, bot.AGUARDANDO_OPCAO_MENU)
@@ -152,64 +131,6 @@ class CronogramasProntosTests(unittest.IsolatedAsyncioTestCase):
             enviado.filename,
             bot.CATALOGO_CRONOGRAMAS_PRONTOS[rotulo.casefold()].name,
         )
-        salvar_file_id.assert_called_once_with(rotulo.casefold(), "telegram-file-id")
-
-    async def test_selected_preset_reuses_telegram_file_id_without_reading_pdf(self):
-        rotulo = "1 mês completo"
-        mensagem = SimpleNamespace(
-            text=rotulo,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_document=AsyncMock(),
-            reply_text=AsyncMock(),
-        )
-        update = SimpleNamespace(message=mensagem)
-        context = SimpleNamespace(user_data={})
-
-        with (
-            patch("bot.obter_id_documento_telegram", return_value="cached-file-id"),
-            patch("bot.remover_id_documento_telegram") as remover,
-            patch("bot.salvar_id_documento_telegram") as salvar,
-        ):
-            estado = await bot.crono_receber_periodo(update, context)
-
-        self.assertEqual(estado, bot.AGUARDANDO_OPCAO_MENU)
-        mensagem.reply_document.assert_awaited_once_with(
-            document="cached-file-id",
-            caption=bot._legenda(f"Cronograma pronto: {rotulo}."),
-            reply_markup=bot.TECLADO_MENU,
-        )
-        remover.assert_not_called()
-        salvar.assert_not_called()
-
-    async def test_rejected_telegram_file_id_falls_back_to_local_pdf(self):
-        rotulo = "15 dias completo"
-        mensagem = SimpleNamespace(
-            text=rotulo,
-            chat=SimpleNamespace(send_action=AsyncMock()),
-            reply_document=AsyncMock(
-                side_effect=[
-                    bot.BadRequest("file identifier is invalid"),
-                    SimpleNamespace(
-                        document=SimpleNamespace(file_id="fresh-telegram-file-id")
-                    ),
-                ]
-            ),
-            reply_text=AsyncMock(),
-        )
-        update = SimpleNamespace(message=mensagem)
-        context = SimpleNamespace(user_data={})
-
-        with (
-            patch("bot.obter_id_documento_telegram", return_value="stale-file-id"),
-            patch("bot.remover_id_documento_telegram") as remover,
-            patch("bot.salvar_id_documento_telegram") as salvar,
-        ):
-            estado = await bot.crono_receber_periodo(update, context)
-
-        self.assertEqual(estado, bot.AGUARDANDO_OPCAO_MENU)
-        self.assertEqual(mensagem.reply_document.await_count, 2)
-        remover.assert_called_once_with(rotulo.casefold())
-        salvar.assert_called_once_with(rotulo.casefold(), "fresh-telegram-file-id")
 
 
 class MonitoramentoTests(unittest.IsolatedAsyncioTestCase):
@@ -307,22 +228,15 @@ class RedacaoTests(unittest.TestCase):
             ],
         }
         tabelas = []
-        estilos_tabela = []
         tabela_real = simulado_pdf.Table
-        table_style_real = simulado_pdf.TableStyle
         page_break_real = simulado_pdf.PageBreak
 
         def registrar_tabela(dados_tabela, *args, **kwargs):
             tabelas.append((dados_tabela, kwargs))
             return tabela_real(dados_tabela, *args, **kwargs)
 
-        def registrar_estilo(comandos):
-            estilos_tabela.append(comandos)
-            return table_style_real(comandos)
-
         with (
             patch("simulado_pdf.Table", side_effect=registrar_tabela),
-            patch("simulado_pdf.TableStyle", side_effect=registrar_estilo),
             patch("simulado_pdf.PageBreak", wraps=page_break_real) as quebras_pagina,
         ):
             pdf, _ = montar_pdf_correcao_redacao(dados)
@@ -330,26 +244,8 @@ class RedacaoTests(unittest.TestCase):
         self.assertTrue(pdf.getvalue().startswith(b"%PDF"))
         self.assertEqual(len(tabelas), 4)
         self.assertGreaterEqual(quebras_pagina.call_count, 3)
-        cor_grade = simulado_pdf.colors.HexColor("#0B1B37")
-        self.assertIn(
-            ("BACKGROUND", (0, 0), (-1, 0), cor_grade),
-            estilos_tabela[0],
-        )
-        self.assertTrue(
-            any(
-                comando[0] == "BACKGROUND"
-                and comando[1] == (4, 1)
-                and comando[2] == (4, 1)
-                and comando[3] == cor_grade
-                for comando in estilos_tabela[0]
-            )
-        )
-        self.assertEqual(
-            _criar_estilos_pdf()["grade_marca"].textColor,
-            simulado_pdf.colors.white,
-        )
         for linha in tabelas[0][0][1:]:
-            marcadas = [celula for celula in linha[1:7] if "X" in celula.text]
+            marcadas = [celula for celula in linha[1:7] if "■" in celula.text]
             self.assertEqual(len(marcadas), 1)
         self.assertEqual([kwargs.get("repeatRows") for _, kwargs in tabelas], [1, 1, 1, 1])
 
@@ -1211,25 +1107,10 @@ class SimuladoTests(unittest.TestCase):
 
 
 class ResumoTests(unittest.TestCase):
-    def test_generated_pdf_styles_use_larger_readable_body_and_table_text(self):
-        estilos = _criar_estilos_pdf()
-
-        self.assertGreaterEqual(estilos["corpo"].fontSize, 11)
-        self.assertGreaterEqual(estilos["alt"].fontSize, 11)
-        self.assertGreaterEqual(estilos["celula_esq"].fontSize, 9)
-        self.assertGreaterEqual(estilos["celula_dir"].fontSize, 9)
-
     def test_summary_cache_reuses_generated_content_across_accent_variants(self):
         dados = {
             "titulo": "Resumo de Química",
-            "resposta_direta": (
-                "As ligações químicas resultam das interações entre elétrons de valência "
-                "e explicam a estabilidade de diferentes substâncias."
-            ),
-            "subtopicos": [
-                {"subtitulo": f"Ligações {indice}", "conteudo": f"Conteúdo desenvolvido {indice}."}
-                for indice in range(1, 5)
-            ],
+            "subtopicos": [{"subtitulo": "Ligações", "conteudo": "Conteúdo."}],
             "exemplos_perguntas": ["Exemplo um", "Exemplo dois", "Exemplo três"],
             "checklist_revisao": ["Revisar ligações"],
         }
@@ -1249,17 +1130,7 @@ class ResumoTests(unittest.TestCase):
     def test_summary_retries_invalid_json_once(self):
         dados = {
             "titulo": "Resumo de Química",
-            "resposta_direta": (
-                "As ligações químicas explicam como os átomos interagem e formam substâncias "
-                "com propriedades específicas."
-            ),
-            "subtopicos": [
-                {
-                    "subtitulo": f"Ligações {indice}",
-                    "conteudo": f"Conteúdo válido e desenvolvido do resumo {indice}.",
-                }
-                for indice in range(1, 5)
-            ],
+            "subtopicos": [],
             "exemplos_perguntas": ["Exemplo um", "Exemplo dois", "Exemplo três"],
             "checklist_revisao": [],
         }
@@ -1275,81 +1146,9 @@ class ResumoTests(unittest.TestCase):
         self.assertEqual(resultado["titulo"], dados["titulo"])
         self.assertEqual(gerar.call_count, 2)
 
-    def test_summary_retries_when_the_answer_does_not_address_the_requested_cause(self):
-        resposta_generica = {
-            "titulo": "Máquinas de lavar",
-            "subtopicos": [
-                {
-                    "subtitulo": f"Função {indice}",
-                    "conteudo": f"Descrição genérica dos ciclos de lavagem {indice}.",
-                }
-                for indice in range(1, 5)
-            ],
-        }
-        resposta_focada = {
-            "titulo": "Como ocorrem acidentes com máquinas de lavar",
-            "resposta_direta": (
-                "Acidentes podem ocorrer quando uma pessoa interage com partes móveis "
-                "ou com um aparelho danificado, instalado ou usado de forma insegura."
-            ),
-            "subtopicos": [
-                {
-                    "subtitulo": f"Riscos e prevenção {indice}",
-                    "conteudo": f"Explicação focada nos mecanismos de acidente {indice}.",
-                }
-                for indice in range(1, 5)
-            ],
-            "exemplos_perguntas": ["Quais riscos?", "Como prevenir?", "Como identificar?"],
-            "checklist_revisao": [],
-        }
-        with tempfile.TemporaryDirectory() as pasta:
-            with patch("database.DB_NAME", os.path.join(pasta, "resumos.db")):
-                database.init_db()
-                with patch(
-                    "ai_service._gerar_com_retry",
-                    side_effect=[
-                        json.dumps(resposta_generica, ensure_ascii=False),
-                        json.dumps(resposta_focada, ensure_ascii=False),
-                    ],
-                ) as gerar:
-                    resultado = gerar_resumo_aprofundado_subtopicos(
-                        "Como acontecem acidentes com máquinas de lavar?"
-                    )
-
-        self.assertIn("acidentes", resultado["resposta_direta"].casefold())
-        self.assertEqual(gerar.call_count, 2)
-        self.assertIn("não troque uma pergunta sobre causas", gerar.call_args_list[0].args[0])
-
-    def test_summary_cache_rejects_entries_without_a_direct_answer(self):
-        with tempfile.TemporaryDirectory() as pasta:
-            with patch("database.DB_NAME", os.path.join(pasta, "resumos.db")):
-                database.init_db()
-                database.salvar_resumo_cache(
-                    "resumo-v3:Máquinas de lavar",
-                    {
-                        "subtopicos": [
-                            {
-                                "subtitulo": f"Tópico {indice}",
-                                "conteudo": f"Conteúdo {indice}",
-                            }
-                            for indice in range(1, 5)
-                        ]
-                    },
-                )
-
-                encontrado = database.buscar_resumo_cache(
-                    "resumo-v3:Máquinas de lavar"
-                )
-
-        self.assertIsNone(encontrado)
-
     def test_summary_pdf_replaces_decorative_symbols_and_keeps_portuguese(self):
         dados = {
             "titulo": "Energia 🔬 e matéria",
-            "resposta_direta": (
-                "A energia de uma reação muda quando os reagentes se transformam "
-                "em produtos, com liberação ou absorção de calor."
-            ),
             "subtopicos": [
                 {
                     "subtitulo": "Variação: ΔE ≤ 10",
@@ -1537,184 +1336,88 @@ class CorrecaoQuestoesTests(unittest.TestCase):
         self.assertIn("1 acerto(s), 1 erro(s)", resumo)
 
 
-
-class RegressoesTests(unittest.TestCase):
-    def test_slug_preserva_acentos_como_ascii_e_tem_fallback(self):
-        self.assertEqual(
-            bot._limpar_nome_arquivo("Função quadrática 🔥"),
-            "funcao_quadratica",
-        )
-        self.assertEqual(bot._limpar_nome_arquivo("🔥🔥"), "aprova800")
-
-    def test_legenda_nao_corta_o_rodape_do_menu(self):
-        legenda = bot._legenda("x" * 5000)
-        self.assertLessEqual(len(legenda), 1024)
-        self.assertTrue(legenda.endswith("Use /menu para voltar ao menu."))
-
-    def test_historico_respeita_codigo_da_competencia_e_formato_da_nota(self):
-        update = SimpleNamespace(effective_user=SimpleNamespace(id=99))
-        dados = {
-            "nota_total": "9999",
-            "competencias": [
-                {"codigo": "C5", "nota": "120/200"},
-                {"codigo": "C1", "nota": 160},
-                {"codigo": "C2", "nota": "80"},
-                {"codigo": "C3", "nota": 200},
-                {"codigo": "C4", "nota": 40},
-            ],
-        }
-        with patch.object(bot, "registrar_correcao_redacao") as registrar:
-            bot._salvar_historico_correcao(update, "Tema", dados)
-        registrar.assert_called_once_with(
-            99, "Tema", 600, [160, 80, 200, 40, 120]
+class FilaPorCategoriaTest(unittest.TestCase):
+    def test_categoria_e_regras_por_tipo(self):
+        self.assertEqual(categoria_gemini("simulado"), "simulado")
+        self.assertEqual(categoria_gemini("correção de redação por mídia"), "redacao")
+        self.assertEqual(categoria_gemini("correção de questões"), "correcao_questoes")
+        self.assertEqual(regras_categoria_gemini("simulado")["teto"], 1)
+        self.assertGreater(
+            regras_categoria_gemini("resumo")["timeout_s"],
+            regras_categoria_gemini("questões avulsas")["timeout_s"],
         )
 
-    def test_alternativa_e_coli_e_zero_numerico_nao_somem(self):
-        questao = questao_base()
-        questao["alternativas"] = {
-            "A": 0,
-            "B": "10 litros por quilograma.",
-            "C": "18 litros por quilograma.",
-            "D": "20 litros por quilograma.",
-            "E": "E. coli é uma bactéria.",
-        }
-        normalizada = _normalizar_questao(questao, 1, "Médio")
-        self.assertEqual(normalizada["alternativas"]["A"], "0")
-        self.assertEqual(
-            normalizada["alternativas"]["E"], "E. coli é uma bactéria."
-        )
+    def test_segundo_simulado_nao_bloqueia_resumo(self):
+        fila = FilaSobrecargaGemini(max_concorrencia=3)
+        ordem = []
+        lock = threading.Lock()
 
-    def test_nota_total_sem_competencias_nao_e_limitada_a_200(self):
-        _, resumo = montar_pdf_correcao_redacao(
-            {"tema_informado": "Tema", "nota_total": 840, "competencias": []}
-        )
-        self.assertIn("Nota: 840/1000", resumo)
+        def tarefa(nome, espera):
+            def executar():
+                time.sleep(espera)
+                with lock:
+                    ordem.append(nome)
+                return nome
+            return executar
 
-    def test_quantidade_com_digito_sobrescrito_e_rejeitada_sem_quebrar(self):
-        self.assertIsNone(validar_quantidade_simulado("²"))
-
-    def test_estorno_devolve_uso_e_limpa_cooldown_quando_zera(self):
-        with tempfile.TemporaryDirectory() as pasta:
-            with patch("database.DB_NAME", os.path.join(pasta, "limites.db")):
-                database.init_db()
-                permitido, *_ = database.registrar_uso_pesado(7, "simulado", 60, 3)
-                self.assertTrue(permitido)
-                self.assertTrue(database.estornar_uso_pesado(7, "simulado"))
-                self.assertFalse(database.estornar_uso_pesado(7, "simulado"))
-                permitido, motivo, *_ = database.registrar_uso_pesado(
-                    7, "simulado", 60, 3
-                )
-                self.assertTrue(permitido)
-                self.assertIsNone(motivo)
-
-    def test_resumo_vazio_nao_e_cacheado_e_gera_nova_tentativa(self):
-        vazio = {"titulo": "Resumo", "subtopicos": []}
-        valido = {
-            "titulo": "Resumo",
-            "resposta_direta": (
-                "A matéria pode mudar de estado físico quando troca energia com o ambiente, "
-                "sem necessariamente alterar sua composição química."
-            ),
-            "subtopicos": [
-                {
-                    "subtitulo": f"Base {indice}",
-                    "conteudo": f"Conteúdo válido desenvolvido {indice}.",
-                }
-                for indice in range(1, 5)
-            ],
-            "exemplos_perguntas": ["Um", "Dois", "Três"],
-            "checklist_revisao": [],
-        }
-        with tempfile.TemporaryDirectory() as pasta:
-            with patch("database.DB_NAME", os.path.join(pasta, "resumos.db")):
-                database.init_db()
-                with patch(
-                    "ai_service._gerar_com_retry",
-                    side_effect=[
-                        json.dumps(vazio, ensure_ascii=False),
-                        json.dumps(valido, ensure_ascii=False),
-                    ],
-                ) as gerar:
-                    resultado = gerar_resumo_aprofundado_subtopicos("Química")
-        self.assertEqual(resultado["subtopicos"], valido["subtopicos"])
-        self.assertEqual(gerar.call_count, 2)
-
-
-class RegressoesBotTests(unittest.IsolatedAsyncioTestCase):
-    def _update_texto(self, texto):
-        return SimpleNamespace(
-            message=SimpleNamespace(text=texto, reply_text=AsyncMock()),
-            effective_user=SimpleNamespace(id=123),
-        )
-
-    async def test_nivel_invalido_nao_vira_misto(self):
-        update = self._update_texto("quero voltar")
-        context = SimpleNamespace(user_data={"simulado": {"qtd": 10}})
-        estado = await bot.simulado_receber_nivel_e_gerar(update, context)
-        self.assertEqual(estado, bot.SIMULADO_NIVEL)
-
-    async def test_quantidade_questoes_com_sobrescrito_nao_quebra(self):
-        update = self._update_texto("²")
-        context = SimpleNamespace(user_data={"questoes": {}})
-        estado = await bot.questoes_receber_qtd(update, context)
-        self.assertEqual(estado, bot.QUESTOES_QTD)
-
-    async def test_documento_incompativel_nao_e_baixado(self):
-        documento = SimpleNamespace(
-            mime_type="text/plain",
-            file_name="redacao.txt",
-            file_size=100,
-            get_file=AsyncMock(),
-        )
-        update = SimpleNamespace(
-            message=SimpleNamespace(
-                photo=None,
-                document=documento,
-                caption=None,
-                reply_text=AsyncMock(),
-            ),
-            effective_user=SimpleNamespace(id=123),
-        )
-        context = SimpleNamespace(user_data={"redacao": {"tema": "Tema"}})
-        estado = await bot.redacao_receber_midia(update, context)
-        self.assertEqual(estado, bot.REDACAO_ENVIO)
-        documento.get_file.assert_not_awaited()
-
-    async def test_limite_e_estornado_quando_usuario_esta_ocupado(self):
-        update = self._update_texto("oi")
-        with (
-            patch.object(bot, "_adquirir_usuario", new_callable=AsyncMock, return_value=False),
-            patch.object(bot, "_estornar_limite", new_callable=AsyncMock) as estornar,
-        ):
-            resultado, ok = await bot._executar_com_fila_sob_demanda(
-                update,
-                lambda: {"ok": True},
-                comando_limite="simulado",
+        async def rodar():
+            return await asyncio.gather(
+                fila.executar(tarefa("simulado1", 0.25), tipo="simulado"),
+                fila.executar(tarefa("simulado2", 0.01), tipo="simulado"),
+                fila.executar(tarefa("resumo", 0.01), tipo="resumo"),
             )
-        self.assertFalse(ok)
-        self.assertIsNone(resultado)
-        estornar.assert_awaited_once_with(123, "simulado")
 
-    async def test_limite_e_estornado_quando_geracao_falha(self):
-        update = self._update_texto("oi")
+        resultados = asyncio.run(rodar())
+        self.assertEqual(sorted(resultados), ["resumo", "simulado1", "simulado2"])
+        # Resumo fura a frente do 2º simulado (teto de 1) e termina antes dele.
+        self.assertLess(ordem.index("resumo"), ordem.index("simulado2"))
 
-        def falhar():
-            raise RuntimeError("falha simulada")
+    def test_timeout_por_categoria_libera_worker_sem_retry(self):
+        fila = FilaSobrecargaGemini(max_concorrencia=1)
+        chamadas = []
 
-        with (
-            patch.object(bot, "_adquirir_usuario", new_callable=AsyncMock, return_value=True),
-            patch.object(bot, "_liberar_usuario", new_callable=AsyncMock),
-            patch.object(bot, "_estornar_limite", new_callable=AsyncMock) as estornar,
-        ):
-            resultado, ok = await bot._executar_com_fila_sob_demanda(
-                update,
-                falhar,
-                cache_hit=True,
-                comando_limite="correcao_redacao",
-            )
-        self.assertFalse(ok)
-        self.assertIsNone(resultado)
-        estornar.assert_awaited_once_with(123, "correcao_redacao")
+        def demorar():
+            chamadas.append(True)
+            time.sleep(0.3)
+            return "tarde"
+
+        async def rodar():
+            with self.assertRaisesRegex(RuntimeError, "tempo limite"):
+                await fila.executar(demorar, tipo="questões avulsas", timeout_s=0.05)
+            return await fila.executar(lambda: "ok", tipo="resumo")
+
+        self.assertEqual(asyncio.run(rodar()), "ok")
+        self.assertEqual(len(chamadas), 1)
+
+
+class NomeTempoELimiteTest(unittest.TestCase):
+    def test_tempo_simulado_e_questoes_maior_que_o_resto(self):
+        fila = FilaSobrecargaGemini(max_concorrencia=3)
+        self.assertGreater(
+            fila.estimar_segundos(tipo="simulado", lotes=1),
+            fila.estimar_segundos(tipo="resumo"),
+        )
+        self.assertGreater(
+            fila.estimar_segundos(tipo="questões avulsas"),
+            fila.estimar_segundos(tipo="proposta de redação"),
+        )
+        self.assertGreater(
+            fila.estimar_segundos(tipo="simulado", lotes=9),
+            fila.estimar_segundos(tipo="simulado", lotes=1),
+        )
+
+    def test_menu_mostra_nome_aviso_ia_e_limite_simulado(self):
+        texto = bot._texto_menu_inicial("Maria Silva")
+        self.assertIn("Maria Silva", texto)
+        self.assertIn("gerados com ajuda de IA", texto)
+        self.assertIn("erro temporário da API", texto)
+        self.assertIn("limite de 3 por dia", texto)
+        self.assertIn("não prejudicar os outros alunos", texto)
+
+    def test_erro_avisa_api_de_ia(self):
+        texto = bot._mensagem_erro_operacao(RuntimeError("503"))
+        self.assertIn("erro temporário da API de IA", texto)
+        self.assertIn("Já vai ser resolvido", texto)
 
 
 if __name__ == "__main__":

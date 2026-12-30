@@ -1,5 +1,7 @@
 from __future__ import annotations
+
 import json
+import os
 import math
 import re
 import sqlite3
@@ -8,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 BR_TZ = timezone(timedelta(hours=-3))
-DB_NAME = "enem_2027.db"
+DB_NAME = os.environ.get("DB_PATH", "enem_2027.db")
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -24,14 +26,13 @@ def agora_br() -> datetime:
 
 
 def get_conn() -> sqlite3.Connection:
-    # Vários workers da fila + handlers escrevem ao mesmo tempo: sem
-    # busy_timeout/WAL isso vira "database is locked" sob concorrência.
+    # WAL + busy_timeout: com 3 workers gravando ao mesmo tempo, sem isso
+    # o SQLite devolve "database is locked" para o aluno.
     conn = sqlite3.connect(DB_NAME, timeout=30.0, factory=_ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -120,13 +121,6 @@ def init_db() -> None:
             )
         """)
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS cache_documentos_telegram (
-                chave TEXT PRIMARY KEY,
-                file_id TEXT NOT NULL,
-                atualizado_em TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
             CREATE TABLE IF NOT EXISTS fila_gemini (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
@@ -160,49 +154,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_usuario_questoes_vistas_hash
             ON usuario_questoes_vistas (questao_hash, user_id)
         """)
-        _migrar_colunas(conn)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_fila_gemini_status_tipo
+            ON fila_gemini (status, tipo, criado_em)
+        """)
         conn.commit()
 
-
-_COLUNAS_ESPERADAS = {
-    "usuarios": {
-        "username": "TEXT",
-        "nome_telegram": "TEXT",
-        "nome_cadastro": "TEXT",
-        "vip_expira_em": "TEXT",
-        "criado_em": "TEXT NOT NULL DEFAULT ''",
-    },
-    "simulados_lotes": {
-        "aguardando_confirmacao": "INTEGER NOT NULL DEFAULT 0",
-        "atualizado_em": "TEXT NOT NULL DEFAULT ''",
-    },
-    "fila_gemini": {
-        "tentativas": "INTEGER NOT NULL DEFAULT 0",
-        "erro": "TEXT",
-        "next_run_at": "TEXT",
-        "payload_json": "TEXT NOT NULL DEFAULT '{}'",
-        "atualizado_em": "TEXT NOT NULL DEFAULT ''",
-    },
-    "limites_uso_ia": {
-        "quantidade": "INTEGER NOT NULL DEFAULT 0",
-        "ultimo_uso": "TEXT",
-    },
-}
-
-
-def _migrar_colunas(conn: sqlite3.Connection) -> None:
-    """Adiciona colunas que faltam em bancos criados por versões antigas."""
-    for tabela, colunas in _COLUNAS_ESPERADAS.items():
-        existentes = {
-            linha[1] for linha in conn.execute(f"PRAGMA table_info({tabela})")
-        }
-        if not existentes:
-            continue
-        for coluna, definicao in colunas.items():
-            if coluna not in existentes:
-                conn.execute(
-                    f"ALTER TABLE {tabela} ADD COLUMN {coluna} {definicao}"
-                )
 
 
 def enfileirar_tarefa_gemini(
@@ -211,7 +169,7 @@ def enfileirar_tarefa_gemini(
     payload: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
     agora = agora_br().isoformat()
-    payload_json = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":"), default=str)
+    payload_json = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":"))
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.execute(
@@ -235,7 +193,7 @@ def iniciar_tarefa_gemini(tarefa_id: int) -> int:
     agora = agora_br().isoformat()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute(
+        conn.execute(
             """
             UPDATE fila_gemini
             SET status = 'processing',
@@ -253,9 +211,6 @@ def iniciar_tarefa_gemini(tarefa_id: int) -> int:
         ).fetchone()
         if linha is None:
             raise ValueError(f"Tarefa Gemini {tarefa_id} não encontrada.")
-        if cursor.rowcount == 0:
-            # Já saiu de 'pending' (concluída/falhou/reagendada): não processar de novo.
-            raise ValueError(f"Tarefa Gemini {tarefa_id} não está pendente.")
         return int(linha["tentativas"])
 
 
@@ -343,12 +298,7 @@ def obter_tarefa_gemini(tarefa_id: int) -> dict[str, Any] | None:
     if linha is None:
         return None
     tarefa = dict(linha)
-    try:
-        tarefa["payload"] = json.loads(tarefa.pop("payload_json") or "{}")
-    except (TypeError, ValueError):
-        tarefa["payload"] = {}
-    if not isinstance(tarefa["payload"], dict):
-        tarefa["payload"] = {}
+    tarefa["payload"] = json.loads(tarefa.pop("payload_json"))
     return tarefa
 
 
@@ -390,17 +340,8 @@ def registrar_uso_pesado(
             return False, "limite_diario", segundos_ate_reset, 0
 
         if linha is not None and linha["ultimo_uso"] and cooldown_segundos:
-            try:
-                ultimo_uso = datetime.fromisoformat(linha["ultimo_uso"])
-            except (TypeError, ValueError):
-                ultimo_uso = None
-            if ultimo_uso is not None and ultimo_uso.tzinfo is None:
-                ultimo_uso = ultimo_uso.replace(tzinfo=BR_TZ)
-            restante = (
-                cooldown_segundos - (momento - ultimo_uso).total_seconds()
-                if ultimo_uso is not None
-                else 0
-            )
+            ultimo_uso = datetime.fromisoformat(linha["ultimo_uso"])
+            restante = cooldown_segundos - (momento - ultimo_uso).total_seconds()
             if restante > 0:
                 return (
                     False,
@@ -431,57 +372,8 @@ def registrar_uso_pesado(
     return True, None, 0, max(0, limite_diario - quantidade_nova)
 
 
-def estornar_uso_pesado(
-    user_id: int,
-    comando: str,
-    agora: datetime | None = None,
-) -> bool:
-    """Devolve 1 uso do limite diário quando o pedido falhou sem entregar nada.
-
-    O cooldown só é limpo se a quantidade zerar; assim quem já teve um pedido
-    entregue hoje não ganha um atalho para furar o intervalo entre pedidos.
-    """
-    momento = agora or agora_br()
-    if momento.tzinfo is None:
-        momento = momento.replace(tzinfo=BR_TZ)
-    data_uso = momento.astimezone(BR_TZ).date().isoformat()
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        linha = conn.execute(
-            """
-            SELECT data_uso, quantidade, ultimo_uso
-            FROM limites_uso_ia
-            WHERE user_id = ? AND comando = ?
-            """,
-            (user_id, comando),
-        ).fetchone()
-        if (
-            linha is None
-            or linha["data_uso"] != data_uso
-            or int(linha["quantidade"]) <= 0
-        ):
-            return False
-        nova_quantidade = int(linha["quantidade"]) - 1
-        conn.execute(
-            """
-            UPDATE limites_uso_ia
-            SET quantidade = ?, ultimo_uso = ?
-            WHERE user_id = ? AND comando = ?
-            """,
-            (
-                nova_quantidade,
-                None if nova_quantidade == 0 else linha["ultimo_uso"],
-                user_id,
-                comando,
-            ),
-        )
-        conn.commit()
-    return True
-
-
 def buscar_resumo_cache(assunto: str) -> dict[str, Any] | None:
-    # Mesma truncagem do salvar; sem isso assunto longo nunca acerta o cache.
-    assunto_key = _chave_busca_questao(" ".join((assunto or "").split())[:300])
+    assunto_key = _chave_busca_questao(assunto)
     if not assunto_key:
         return None
     with get_conn() as conn:
@@ -491,35 +383,9 @@ def buscar_resumo_cache(assunto: str) -> dict[str, Any] | None:
         ).fetchone()
     if linha is None:
         return None
-    try:
-        dados = json.loads(linha["dados_json"])
-    except (TypeError, ValueError):
-        dados = None
-    subtopicos = dados.get("subtopicos") if isinstance(dados, dict) else None
-    subtopicos_validos = (
-        [
-            item
-            for item in subtopicos
-            if isinstance(item, dict)
-            and str(item.get("subtitulo") or "").strip()
-            and str(item.get("conteudo") or "").strip()
-        ]
-        if isinstance(subtopicos, list)
-        else []
-    )
-    resposta_direta_raw = (
-        dados.get("resposta_direta") if isinstance(dados, dict) else ""
-    )
-    resposta_direta = str(resposta_direta_raw or "").strip()
-    valido = len(resposta_direta) >= 80 and 4 <= len(subtopicos_validos) <= 6
-    if not valido:
-        # Cache corrompido/incompleto não pode travar o assunto para sempre.
-        with get_conn() as conn:
-            conn.execute(
-                "DELETE FROM resumos_cache WHERE assunto_key = ?", (assunto_key,)
-            )
-            conn.commit()
-        return None
+    dados = json.loads(linha["dados_json"])
+    if not isinstance(dados, dict):
+        raise ValueError(f"Resumo armazenado inválido para o assunto {assunto!r}.")
     return dados
 
 
@@ -540,49 +406,6 @@ def salvar_resumo_cache(assunto: str, dados: dict[str, Any]) -> None:
                 atualizado_em = excluded.atualizado_em
             """,
             (assunto_key, assunto_limpo, dados_json, agora_br().isoformat()),
-        )
-        conn.commit()
-
-
-def obter_id_documento_telegram(chave: str) -> str | None:
-    chave_limpa = " ".join((chave or "").split())
-    if not chave_limpa:
-        return None
-    with get_conn() as conn:
-        linha = conn.execute(
-            "SELECT file_id FROM cache_documentos_telegram WHERE chave = ?",
-            (chave_limpa,),
-        ).fetchone()
-    return str(linha["file_id"]) if linha is not None else None
-
-
-def salvar_id_documento_telegram(chave: str, file_id: str) -> None:
-    chave_limpa = " ".join((chave or "").split())
-    file_id_limpo = (file_id or "").strip()
-    if not chave_limpa or not file_id_limpo:
-        raise ValueError("A chave do documento e o file_id do Telegram são obrigatórios.")
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO cache_documentos_telegram (chave, file_id, atualizado_em)
-            VALUES (?, ?, ?)
-            ON CONFLICT(chave) DO UPDATE SET
-                file_id = excluded.file_id,
-                atualizado_em = excluded.atualizado_em
-            """,
-            (chave_limpa, file_id_limpo, agora_br().isoformat()),
-        )
-        conn.commit()
-
-
-def remover_id_documento_telegram(chave: str) -> None:
-    chave_limpa = " ".join((chave or "").split())
-    if not chave_limpa:
-        return
-    with get_conn() as conn:
-        conn.execute(
-            "DELETE FROM cache_documentos_telegram WHERE chave = ?",
-            (chave_limpa,),
         )
         conn.commit()
 
@@ -609,8 +432,6 @@ def salvar_questoes_compartilhadas(
     tema_key = _chave_busca_questao(tema_limpo)
     linhas = []
     for questao, questao_hash in zip(questoes, hashes):
-        if not isinstance(questao, dict) or not str(questao_hash or "").strip():
-            continue
         disciplina = " ".join(str(questao.get("disciplina") or "Geral").split())[:120]
         assunto = " ".join(str(questao.get("assunto") or tema_limpo).split())[:200]
         nivel = " ".join(str(questao.get("nivel") or "Misto").split())[:40]
@@ -651,12 +472,7 @@ def buscar_questoes_compartilhadas(
     hashes_excluir: list[str] | None = None,
     incluir_outras_areas: bool = False,
 ) -> list[tuple[str, dict[str, Any]]]:
-    if isinstance(limite, bool):
-        return []
-    try:
-        limite_seguro = max(0, min(int(limite), 90))
-    except (TypeError, ValueError):
-        return []
+    limite_seguro = max(0, min(int(limite), 90))
     if limite_seguro == 0:
         return []
 
@@ -672,10 +488,7 @@ def buscar_questoes_compartilhadas(
         """
     ]
     if not incluir_outras_areas:
-        # Mesma truncagem do salvar_questoes_compartilhadas.
-        tema_key = _chave_busca_questao(" ".join((tema or "").split())[:200])
-        if not tema_key:
-            return []
+        tema_key = _chave_busca_questao(tema)
         condicoes.append(
             """
             (
@@ -726,10 +539,7 @@ def buscar_questoes_compartilhadas(
         linhas = conn.execute(consulta, parametros).fetchall()
     resultado: list[tuple[str, dict[str, Any]]] = []
     for linha in linhas:
-        try:
-            questao = json.loads(linha["questao_json"])
-        except (TypeError, ValueError):
-            continue
+        questao = json.loads(linha["questao_json"])
         if isinstance(questao, dict):
             resultado.append((str(linha["questao_hash"]), questao))
     return resultado
@@ -740,21 +550,13 @@ def registrar_questoes_vistas(user_id: int, hashes: list[str]) -> None:
         return
     vista_em = agora_br().isoformat()
     with get_conn() as conn:
-        # Só registra hashes que existem no pool (foreign_keys está ligado e a
-        # questão pode não ter sido salva se o pool falhou).
         conn.executemany(
             """
             INSERT OR IGNORE INTO usuario_questoes_vistas
                 (user_id, questao_hash, vista_em)
-            SELECT ?, questao_hash, ?
-            FROM questoes_compartilhadas
-            WHERE questao_hash = ?
+            VALUES (?, ?, ?)
             """,
-            [
-                (user_id, vista_em, questao_hash)
-                for questao_hash in dict.fromkeys(hashes)
-                if str(questao_hash or "").strip()
-            ],
+            [(user_id, questao_hash, vista_em) for questao_hash in dict.fromkeys(hashes)],
         )
         conn.commit()
 
@@ -775,28 +577,28 @@ def listar_hashes_questoes_vistas(user_id: int) -> set[str]:
 def garantir_usuario(user_id: int, username: str | None, nome_telegram: str | None) -> None:
     now = agora_br().isoformat()
     with get_conn() as conn:
-        # Upsert atômico: SELECT+INSERT quebrava com dois /start simultâneos.
-        conn.execute(
-            """
-            INSERT INTO usuarios
-                (user_id, username, nome_telegram, nome_cadastro, vip_expira_em, criado_em)
-            VALUES (?, ?, ?, NULL, NULL, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username = COALESCE(excluded.username, usuarios.username),
-                nome_telegram = CASE
-                    WHEN ? IS NULL THEN usuarios.nome_telegram
-                    ELSE excluded.nome_telegram
-                END
-            """,
-            (
-                user_id,
-                username,
-                nome_telegram or "Estudante",
-                now,
-                nome_telegram,
-            ),
-        )
-        conn.commit()
+        row = conn.execute("SELECT user_id FROM usuarios WHERE user_id = ?", (user_id,)).fetchone()
+        if not row:
+            conn.execute(
+                """
+                INSERT INTO usuarios
+                    (user_id, username, nome_telegram, nome_cadastro, vip_expira_em, criado_em)
+                VALUES (?, ?, ?, NULL, NULL, ?)
+                """,
+                (user_id, username or "", nome_telegram or "Estudante", now),
+            )
+            conn.commit()
+        else:
+            conn.execute(
+                """
+                UPDATE usuarios
+                SET username = COALESCE(?, username),
+                    nome_telegram = COALESCE(?, nome_telegram)
+                WHERE user_id = ?
+                """,
+                (username, nome_telegram, user_id),
+            )
+            conn.commit()
 
 
 def obter_nome_cadastro(user_id: int) -> str | None:
@@ -809,16 +611,13 @@ def obter_nome_cadastro(user_id: int) -> str | None:
 
 
 def salvar_nome_cadastro(user_id: int, nome_cadastro: str) -> None:
-    limpo = " ".join((nome_cadastro or "").strip().split())[:80]
-    garantir_usuario(user_id, None, None)
+    limpo = " ".join(nome_cadastro.strip().split())[:80]
     with get_conn() as conn:
         conn.execute("UPDATE usuarios SET nome_cadastro = ? WHERE user_id = ?", (limpo, user_id))
         conn.commit()
 
 
 def ativar_vip_mensal(user_id: int, dias: int = 30) -> str:
-    # Sem garantir o usuário, o UPDATE afetava 0 linhas e a função fingia ativar.
-    garantir_usuario(user_id, None, None)
     agora = agora_br()
     with get_conn() as conn:
         row = conn.execute("SELECT vip_expira_em FROM usuarios WHERE user_id = ?", (user_id,)).fetchone()
@@ -868,10 +667,6 @@ def salvar_material(user_id: int, tipo: str, titulo: str, conteudo: str) -> int:
 
 
 def listar_materiais(user_id: int, limite: int = 15) -> list[sqlite3.Row]:
-    try:
-        limite = max(1, min(int(limite), 100))
-    except (TypeError, ValueError):
-        limite = 15
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, tipo, titulo, criado_em FROM materiais WHERE user_id = ? ORDER BY id DESC LIMIT ?",
@@ -929,16 +724,7 @@ def limpar_estado_simulado_lote(user_id: int) -> None:
 
 def registrar_correcao_redacao(user_id: int, tema: str, nota_total: int, notas_comp: list[int]) -> None:
     now = agora_br().isoformat()
-
-    def _nota(valor: Any, teto: int) -> int:
-        try:
-            return max(0, min(teto, int(valor)))
-        except (TypeError, ValueError):
-            return 0
-
-    nota_total = _nota(nota_total, 1000)
-    c = [_nota(valor, 200) for valor in (list(notas_comp or []) + [0, 0, 0, 0, 0])[:5]]
-    tema = str(tema or "Redação ENEM")
+    c = (list(notas_comp) + [0, 0, 0, 0, 0])[:5]
     with get_conn() as conn:
         conn.execute(
             """
